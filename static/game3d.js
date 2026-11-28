@@ -169,7 +169,7 @@ if (!LOW) {
     const gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
     gtao.updateGtaoMaterial({ radius: 16, distanceExponent: 1.5, thickness: 6, scale: 1, samples: 12, distanceFallOff: 1 });
     gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
-    gtao.blendIntensity = 0.85;
+    gtao.blendIntensity = 0.7;
     composer.addPass(gtao);
     composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.7, 0.92));
     composer.addPass(new ShaderPass(GradeShader));
@@ -267,7 +267,20 @@ const medkitTex = makeCanvasTexture(1, (g, w, h) => {
 // ---------- Ground, zone, and world objects ----------
 const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
-  new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 1.4, roughness: 1, metalness: 0 })
+  (() => {
+    // Large soft patches of lighter and darker meadow, so the field does not look tiled.
+    const m = new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 1.4, roughness: 1, metalness: 0 });
+    m.onBeforeCompile = sh => {
+      sh.vertexShader = 'varying vec3 vGroundPos;\n' + sh.vertexShader.replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n vGroundPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      sh.fragmentShader = 'varying vec3 vGroundPos;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
+        vec2 gp = vGroundPos.xz;
+        float n = sin(gp.x * 0.004) * sin(gp.y * 0.005) + 0.5 * sin(gp.x * 0.011 + gp.y * 0.007) + 0.25 * sin(gp.y * 0.023 - gp.x * 0.017);
+        n = n * 0.35 + 0.5;
+        diffuseColor.rgb *= mix(vec3(0.82, 0.92, 0.74), vec3(1.1, 1.05, 0.86), clamp(n, 0.0, 1.0));`);
+    };
+    return m;
+  })()
 );
 grassTex.repeat.set(84, 84);
 ground.rotation.x = -Math.PI / 2;
@@ -278,7 +291,22 @@ scene.add(ground);
 // Zone: a translucent wall, built at unit radius and scaled to the live zone.
 const zoneMesh = new THREE.Mesh(
   new THREE.CylinderGeometry(1, 1, 300, 128, 1, true),
-  new THREE.MeshBasicMaterial({ color: 0xff4a6a, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false, fog: false })
+  new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color(0xff4a6a) } },
+    transparent: true, side: THREE.DoubleSide, depthWrite: false,
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    // An energy barrier: bright at the ground, fading upward, with bands rising through it.
+    fragmentShader: `
+      uniform float uTime; uniform vec3 uColor; varying vec2 vUv;
+      void main() {
+        float t = clamp(1.0 - vUv.y, 0.0, 1.0);
+        float base = t * t * t; // no pow(): pow(0.0, y) is NaN on some drivers, and bloom smears NaN
+        float bands = smoothstep(0.82, 1.0, fract(vUv.y * 9.0 - uTime * 0.35)) * t;
+        float a = base * 0.45 + bands * 0.2 + 0.03;
+        a = clamp(a, 0.0, 1.0);
+        gl_FragColor = vec4(uColor * (1.0 + bands), a * 0.7);
+      }`,
+  })
 );
 scene.add(zoneMesh);
 
@@ -492,11 +520,40 @@ function buildWorld(w) {
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
   };
-  // Grass tufts: thin blades in three greens.
-  const tuftGeo = new THREE.ConeGeometry(1.3, 1, 4);
+  // Grass clumps: five curved blades each, dark at the root and light at the tip. Normals point
+  // up so the clump is lit like the ground it grows from.
+  const tuftGeo = (() => {
+    const pos = [], col = [], nor = [], idx = [];
+    for (let b = 0; b < 5; b++) {
+      const a = (b / 5) * Math.PI * 2 + 0.4, lean = 0.35 + (b % 2) * 0.2, w = 0.55;
+      const dx = Math.cos(a), dz = Math.sin(a), px = -dz, pz = dx;
+      const start = pos.length / 3;
+      for (let k = 0; k <= 3; k++) {
+        const t = k / 3, half = w * (1 - t * 0.9), out = lean * t * t * 2.2;
+        for (const side of [-1, 1]) {
+          pos.push(dx * out + px * half * side, t - 0.5, dz * out + pz * half * side);
+          const shade = 0.78 + 0.32 * t;
+          col.push(shade, shade, shade);
+          nor.push(0, 1, 0);
+        }
+      }
+      for (let k = 0; k < 3; k++) {
+        const i = start + k * 2;
+        // Both windings, single-sided: a double-sided blade would light its back face from below.
+        idx.push(i, i + 1, i + 2, i + 1, i + 3, i + 2, i, i + 2, i + 1, i + 1, i + 2, i + 3);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+    g.setIndex(idx);
+    g.scale(2.2, 1, 2.2);
+    return g;
+  })();
   const perShade = LOW ? 600 : 2200;
   [0x4fae3c, 0x76c94a, 0x9bd85e].forEach((color, c) => {
-    const mesh = new THREE.InstancedMesh(tuftGeo, addWind(new THREE.MeshStandardMaterial({ color, roughness: 1 }), 0.35, true), perShade);
+    const mesh = new THREE.InstancedMesh(tuftGeo, addWind(new THREE.MeshStandardMaterial({ color, roughness: 1, vertexColors: true }), 0.35, true), perShade);
     for (let i = 0; i < perShade; i++) {
       const h = 4 + hash01(i, 71 + c) * 6;
       place(mesh, i, hash01(i, 72 + c) * 2000, hash01(i, 75 + c) * 2000, 1, h, h / 2);
@@ -510,6 +567,17 @@ function buildWorld(w) {
     for (let i = 0; i < 260; i++) place(mesh, i, hash01(i, 40 + f) * 2000, hash01(i, 50 + f) * 2000, 1, 0.7, 1.6);
     scene.add(mesh);
   });
+  // Rocks: ankle-high decoration, kept low so nobody mistakes them for cover.
+  const rockCount = LOW ? 80 : 240;
+  const rocks = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ color: 0x9a9a92, roughness: 0.95, flatShading: true }), rockCount);
+  for (let i = 0; i < rockCount; i++) {
+    const r = 1.5 + hash01(i, 91) * 3.5;
+    place(rocks, i, hash01(i, 92) * 2000, hash01(i, 93) * 2000, r, r * 0.55, r * 0.15);
+    rocks.setColorAt(i, new THREE.Color().setHSL(0.1, 0.05, 0.5 + hash01(i, 94) * 0.2));
+  }
+  rocks.castShadow = rocks.receiveShadow = true;
+  scene.add(rocks);
 }
 
 const playerMeshes = new Map();
@@ -2719,6 +2787,7 @@ function renderFrame(now, dt, gameMs) {
   }
 
   WIND.value = now / 1000;
+  zoneMesh.material.uniforms.uTime.value = now / 1000;
   waterNormals.offset.set((now / 1000) * 0.012, (now / 1000) * 0.007);
   if (!renderOn) return; // a test has switched drawing off to keep timers accurate
   if (composer && fxOn) composer.render(); else renderer.render(scene, camera);

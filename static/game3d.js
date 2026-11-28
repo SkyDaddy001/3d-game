@@ -334,6 +334,23 @@ function wallTexFor(width, height) {
   }
   return wallTexCache.get(key);
 }
+// Building details, shared by every building. All sit flush with the walls or on the roof, so
+// they change nothing about where players can walk or shoot.
+const BD = {
+  door: new RoundedBoxGeometry(1, 1, 1, 2, 0.08),
+  ac: new RoundedBoxGeometry(1, 1, 1, 2, 0.12),
+  fan: new THREE.CylinderGeometry(0.38, 0.38, 1.04, 16),
+  tank: new THREE.CylinderGeometry(1, 1, 1, 20),
+  leg: new THREE.CylinderGeometry(0.6, 0.6, 1, 6),
+  mast: new THREE.CylinderGeometry(0.5, 0.8, 1, 6),
+};
+const matDoor = new THREE.MeshStandardMaterial({ color: 0x5a3b26, roughness: 0.6 });
+const matDoorFrame = new THREE.MeshStandardMaterial({ color: 0xf4efe6, roughness: 0.8 });
+const matDoorGlass = new THREE.MeshStandardMaterial({ color: 0x9fd2ee, roughness: 0.08, metalness: 0.5, envMapIntensity: 1.5 });
+const matAC = new THREE.MeshStandardMaterial({ color: 0xd8dde2, roughness: 0.5, metalness: 0.4 });
+const matFan = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.6, metalness: 0.6 });
+const matTank = new THREE.MeshStandardMaterial({ color: 0x8fa3ad, roughness: 0.45, metalness: 0.6 });
+const matStep = new THREE.MeshStandardMaterial({ color: 0xc9c4ba, roughness: 0.95 });
 function makeBuilding(r) {
   const g = new THREE.Group();
   const height = 60 + Math.round(hash01(r.x, r.y) * 3) * WALL_TILE_H * 0.75;
@@ -354,7 +371,37 @@ function makeBuilding(r) {
   const trim = new THREE.Mesh(boxGeo, new THREE.MeshStandardMaterial({ color: 0xfffaf0, roughness: 0.9 }));
   trim.scale.set(r.w + 3, 5, r.h + 3);
   trim.position.y = 2.5;
-  for (const m of [body, roof, cap, trim]) { m.castShadow = true; m.receiveShadow = true; g.add(m); }
+  const parts = [body, roof, cap, trim];
+  const add = (geo, mat, sx, sy, sz, x, y, z) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.scale.set(sx, sy, sz);
+    m.position.set(x, y, z);
+    parts.push(m);
+    return m;
+  };
+  // A front door on one of the long faces, with a frame, glass panel, awning and step.
+  const front = hash01(r.x, r.y + 3) < 0.5 ? 1 : -1, fz = front * (r.h / 2);
+  const dx = (hash01(r.x + 7, r.y) - 0.5) * Math.max(0, r.w - 40);
+  add(BD.door, matDoorFrame, 18, 27, 1.6, dx, 13.5, fz + front * 0.6);
+  add(BD.door, matDoor, 14, 24, 1.6, dx, 12, fz + front * 1.1);
+  add(BD.door, matDoorGlass, 8, 8, 1.6, dx, 17, fz + front * 1.4);
+  add(BD.door, roofMat, 24, 1.6, 8, dx, 28.5, fz + front * 4);
+  add(BD.door, matStep, 22, 2, 6, dx, 1, fz + front * 3);
+  // Rooftop clutter: air-conditioning units, and a water tank and antenna on bigger roofs.
+  const top = height + 5;
+  const units = 1 + Math.floor(hash01(r.y, r.x + 5) * 3);
+  for (let i = 0; i < units; i++) {
+    const ux = (hash01(i, r.x) - 0.5) * (r.w - 24), uz = (hash01(r.y, i) - 0.5) * (r.h - 24);
+    add(BD.ac, matAC, 10, 7, 8, ux, top + 3.5, uz);
+    add(BD.fan, matFan, 6, 0.6, 6, ux, top + 7.1, uz).rotation.set(0, 0, 0);
+  }
+  if (r.w * r.h > 5000) {
+    const tx = -r.w * 0.28, tz = r.h * 0.22;
+    add(BD.tank, matTank, 9, 14, 9, tx, top + 13, tz);
+    for (const [lx, lz] of [[-6, -6], [6, -6], [-6, 6], [6, 6]]) add(BD.leg, matFan, 1, 6, 1, tx + lx, top + 3, tz + lz);
+    add(BD.mast, matFan, 1, 30, 1, r.w * 0.32, top + 15, -r.h * 0.3);
+  }
+  for (const m of parts) { m.castShadow = true; m.receiveShadow = true; g.add(m); }
   g.position.set(r.x + r.w / 2, 0, r.y + r.h / 2);
   return g;
 }
@@ -432,18 +479,34 @@ const trunkGeo = new THREE.CylinderGeometry(3, 4.5, 48, 10);
 const leafGeo = new THREE.IcosahedronGeometry(1, 2);
 const matTrunk = new THREE.MeshStandardMaterial({ color: 0x9a6a3f, roughness: 0.9 });
 const LEAF_MATS = [0x4fbf4a, 0x66cc55, 0x3fae5a, 0x8bd450].map(c => addWind(new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 }), 0.05, false));
+const pineGeo = new THREE.ConeGeometry(1, 1, 9);
+const PINE_MATS = [0x2f7d4a, 0x3a8f55].map(c => addWind(new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true }), 0.03, false));
 function makeTree(r) {
   const g = new THREE.Group();
   const k = 0.85 + hash01(r.x, r.y) * 0.6;
-  const mat = LEAF_MATS[Math.floor(hash01(r.y, r.x) * LEAF_MATS.length)];
+  const shade = Math.floor(hash01(r.y, r.x) * LEAF_MATS.length);
+  const mat = LEAF_MATS[shade], light = LEAF_MATS[(shade + 1) % LEAF_MATS.length];
   const trunk = new THREE.Mesh(trunkGeo, matTrunk);
   trunk.position.y = 24;
   g.add(trunk);
-  for (const [x, y, z, s] of [[0, 64, 0, 22], [-13, 54, 6, 15], [12, 56, -7, 16], [2, 53, 13, 13]]) {
-    const leaf = new THREE.Mesh(leafGeo, mat);
-    leaf.scale.set(s, s * 0.9, s);
-    leaf.position.set(x, y, z);
-    g.add(leaf);
+  if (hash01(r.x + 3, r.y + 11) < 0.35) {
+    // Pine: three stacked cones, widest at the bottom.
+    const pm = PINE_MATS[shade % PINE_MATS.length];
+    for (const [y, rad, hgt] of [[46, 24, 34], [64, 18, 30], [80, 11, 24]]) {
+      const c = new THREE.Mesh(pineGeo, pm);
+      c.scale.set(rad, hgt, rad);
+      c.position.y = y;
+      g.add(c);
+    }
+  } else {
+    // Round tree: a cluster of leaf blobs in two shades, the lighter ones on top where the sun hits.
+    for (const [x, y, z, s, up] of [[0, 64, 0, 22, 1], [-13, 54, 6, 15, 0], [12, 56, -7, 16, 0], [2, 53, 13, 13, 0],
+      [-6, 72, -5, 13, 1], [8, 70, 6, 12, 1], [-11, 61, -10, 11, 0]]) {
+      const leaf = new THREE.Mesh(leafGeo, up ? light : mat);
+      leaf.scale.set(s, s * 0.9, s);
+      leaf.position.set(x, y, z);
+      g.add(leaf);
+    }
   }
   g.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
   g.scale.setScalar(k);
@@ -532,7 +595,7 @@ function buildWorld(w) {
         const t = k / 3, half = w * (1 - t * 0.9), out = lean * t * t * 2.2;
         for (const side of [-1, 1]) {
           pos.push(dx * out + px * half * side, t - 0.5, dz * out + pz * half * side);
-          const shade = 0.78 + 0.32 * t;
+          const shade = 0.6 + 0.36 * t;
           col.push(shade, shade, shade);
           nor.push(0, 1, 0);
         }
@@ -552,7 +615,7 @@ function buildWorld(w) {
     return g;
   })();
   const perShade = LOW ? 600 : 2200;
-  [0x4fae3c, 0x76c94a, 0x9bd85e].forEach((color, c) => {
+  [0x3f9a32, 0x5fb03c, 0x7dbf48].forEach((color, c) => {
     const mesh = new THREE.InstancedMesh(tuftGeo, addWind(new THREE.MeshStandardMaterial({ color, roughness: 1, vertexColors: true }), 0.35, true), perShade);
     for (let i = 0; i < perShade; i++) {
       const h = 4 + hash01(i, 71 + c) * 6;

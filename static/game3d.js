@@ -650,6 +650,71 @@ const beaconMeshes = new Map();
 const pingMeshes = [];
 const tracers = [];
 
+// ---------- Particles: muzzle bursts, impact sparks and dust ----------
+// Two fixed pools of points (bright additive sparks, soft dust), recycled oldest-first, so effects
+// never allocate during play.
+const dotTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d'), grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.4, 'rgba(255,255,255,0.6)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+function makePool(n, size, additive) {
+  const pos = new Float32Array(n * 3).fill(-9999), col = new Float32Array(n * 4);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  const mat = new THREE.PointsMaterial({ size, map: dotTex, vertexColors: true, transparent: true, depthWrite: false,
+    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, fog: false });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  pts.renderOrder = 4;
+  scene.add(pts);
+  return { pts, pos, col, vel: new Float32Array(n * 3), life: new Float32Array(n), max: new Float32Array(n), rgb: new Float32Array(n * 3), grav: new Float32Array(n), n, next: 0 };
+}
+const SPARKS = makePool(LOW ? 160 : 420, 2.6, true), DUST = makePool(LOW ? 60 : 160, 10, false);
+function emit(pool, at, count, color, speed, life, gravity, dir = null, spread = 1) {
+  const c = new THREE.Color(color);
+  for (let k = 0; k < count; k++) {
+    const i = pool.next;
+    pool.next = (pool.next + 1) % pool.n;
+    let vx = Math.random() * 2 - 1, vy = Math.random() * 2 - 1, vz = Math.random() * 2 - 1;
+    if (dir) { vx = dir.x + vx * spread; vy = dir.y + vy * spread; vz = dir.z + vz * spread; }
+    const l = Math.hypot(vx, vy, vz) || 1, sp = speed * (0.5 + Math.random() * 0.7);
+    pool.pos.set([at.x, at.y, at.z], i * 3);
+    pool.vel.set([(vx / l) * sp, (vy / l) * sp, (vz / l) * sp], i * 3);
+    pool.rgb.set([c.r, c.g, c.b], i * 3);
+    pool.life[i] = pool.max[i] = life * (0.7 + Math.random() * 0.6);
+    pool.grav[i] = gravity;
+  }
+}
+function stepPool(pool, dt) {
+  for (let i = 0; i < pool.n; i++) {
+    if (pool.life[i] <= 0) { pool.col[i * 4 + 3] = 0; continue; }
+    pool.life[i] -= dt;
+    const f = Math.max(0, pool.life[i] / pool.max[i]);
+    pool.vel[i * 3 + 1] -= pool.grav[i] * dt;
+    for (let a = 0; a < 3; a++) pool.pos[i * 3 + a] += pool.vel[i * 3 + a] * dt;
+    if (pool.pos[i * 3 + 1] < 0.5) { pool.pos[i * 3 + 1] = 0.5; pool.vel[i * 3 + 1] *= -0.3; }
+    pool.col.set([pool.rgb[i * 3] * f, pool.rgb[i * 3 + 1] * f, pool.rgb[i * 3 + 2] * f, f], i * 4);
+  }
+  pool.pts.geometry.attributes.position.needsUpdate = true;
+  pool.pts.geometry.attributes.color.needsUpdate = true;
+}
+// shotFX: a muzzle burst where a shot leaves the gun, and sparks and dust where it stops.
+function shotFX(from, to) {
+  const dir = to.clone().sub(from).normalize();
+  emit(SPARKS, from, 6, 0xffc46a, 160, 0.07, 0, dir, 0.5);
+  const back = dir.clone().negate();
+  emit(SPARKS, to, 10, 0xffa040, 140, 0.28, 400, back, 0.9);
+  emit(DUST, to, 4, 0xcfc6b4, 18, 0.5, -6, back, 1);
+}
+
 // ---------- Characters ----------
 // Stylized avatars: a big head with blinking eyes, pivoted limbs for a run cycle, and colors
 // picked from the player's name so each player always looks the same to everyone.
@@ -1382,6 +1447,7 @@ function onState(msg) {
       new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.85 }));
     scene.add(line);
     tracers.push({ obj: line, until: performance.now() + 110 });
+    shotFX(from, to);
     soundAt(sh.x, sh.y, SHOT_SOUND[sh.w] ?? SHOT_SOUND.Pistol);
   }
   if (msg.echo) pingMs = pingMs ? lerp(pingMs, performance.now() - msg.echo, 0.1) : performance.now() - msg.echo;
@@ -1592,6 +1658,9 @@ function onLocalShot() {
   const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.8 }));
   scene.add(line);
   tracers.push({ obj: line, until: performance.now() + 90 });
+  const back = muzzle.clone().sub(end).normalize();
+  emit(SPARKS, end, 10, 0xffa040, 140, 0.28, 400, back, 0.9);
+  emit(DUST, end, 4, 0xcfc6b4, 18, 0.5, -6, back, 1);
 }
 
 // ---------- Scene sync ----------
@@ -2816,6 +2885,8 @@ function frame(now) {
 // renderFrame draws one frame. now is the animation clock in milliseconds and dt the seconds since
 // the last frame; gameMs is how far a replay moves forward (unused in a live match).
 function renderFrame(now, dt, gameMs) {
+  stepPool(SPARKS, Math.min(dt, 0.05));
+  stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {
     if (now > tracers[i].until) {
       scene.remove(tracers[i].obj);
@@ -2957,6 +3028,7 @@ function replayShots(upTo, now) {
         new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.9 }));
       scene.add(line);
       tracers.push({ obj: line, until: now + 110 });
+      shotFX(from, to);
       if (!CAPTURE && camera.position.distanceTo(from) < 700) (SHOT_SOUND[p.weapon] ?? SHOT_SOUND.Pistol)();
     }
     direct(f);
@@ -3048,6 +3120,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     draw: on => { renderOn = on; },
     shown: () => ({ x: shown.x, y: shown.y, predicting, pending: pendingMoves.length, ping: pingMs }),
     look: (a, p = 0) => { yaw = a; pitch = p; },
+    particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,
     ammo: () => curr.ammo,
     hold: (k, on) => { if (on) keys.add(k); else keys.delete(k); },

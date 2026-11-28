@@ -5,6 +5,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 
 // World units match the server: x and y span 0..2000 on the ground plane.
 // Three.js uses Y as up, so server (x, y) maps to scene (x, height, z = y).
@@ -60,7 +62,7 @@ const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x8fbf6a, 1.0);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffe4b8, 3.2);
 sun.castShadow = true;
-sun.shadow.mapSize.set(LOW ? 1024 : 2048, LOW ? 1024 : 2048);
+sun.shadow.mapSize.set(LOW ? 1024 : 4096, LOW ? 1024 : 4096);
 Object.assign(sun.shadow.camera, { left: -320, right: 320, top: 320, bottom: -320, near: 10, far: 2000 });
 sun.shadow.bias = -0.0006;
 sun.shadow.normalBias = 0.8;
@@ -122,14 +124,55 @@ const clouds = new THREE.Group();
   scene.add(clouds);
 }
 
-// Post-processing: a gentle bloom on bright highlights, then tone mapping.
+// Colour grade in linear light before tone mapping: a touch more saturation and contrast,
+// and a soft vignette that draws the eye to the centre.
+const GradeShader = {
+  uniforms: { tDiffuse: { value: null }, saturation: { value: 1.1 }, contrast: { value: 1.06 }, vignette: { value: 0.28 } },
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float saturation, contrast, vignette; varying vec2 vUv;
+    void main() {
+      vec4 c = texture2D(tDiffuse, vUv);
+      float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+      c.rgb = mix(vec3(l), c.rgb, saturation);
+      c.rgb = max(vec3(0.0), (c.rgb - 0.18) * contrast + 0.18);
+      vec2 d = vUv - 0.5;
+      c.rgb *= 1.0 - vignette * smoothstep(0.25, 0.75, dot(d, d) * 2.2);
+      gl_FragColor = c;
+    }`,
+};
+
+// Wind: one shared time uniform that sways grass and leaves in the vertex shader.
+const WIND = { value: 0 };
+function addWind(mat, amp, instanced) {
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uWind = WIND;
+    sh.vertexShader = 'uniform float uWind;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      vec3 wp = ${instanced ? 'instanceMatrix[3].xyz' : 'modelMatrix[3].xyz'};
+      float sway = sin(uWind * 1.6 + wp.x * 0.013 + wp.z * 0.017) + 0.5 * sin(uWind * 2.9 + wp.z * 0.031);
+      float bend = ${instanced ? 'clamp(position.y + 0.5, 0.0, 1.0)' : 'clamp(position.y * 0.5 + 0.5, 0.0, 1.0)'};
+      transformed.x += sway * ${amp.toFixed(3)} * bend;
+      transformed.z += sway * ${(amp * 0.6).toFixed(3)} * bend;`);
+  };
+  mat.customProgramCacheKey = () => 'wind' + amp + instanced;
+  return mat;
+}
+
+// Post-processing: ambient occlusion, a gentle bloom on bright highlights, grading, then tone mapping.
 let composer = null;
 if (!LOW) {
   try {
     const target = new THREE.WebGLRenderTarget(innerWidth * DPR, innerHeight * DPR, { type: THREE.HalfFloatType, samples: 4 });
     composer = new EffectComposer(renderer, target);
     composer.addPass(new RenderPass(scene, camera));
+    // Ground-contact shadows: ambient occlusion darkens creases, wall bases and under props.
+    const gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+    gtao.updateGtaoMaterial({ radius: 16, distanceExponent: 1.5, thickness: 6, scale: 1, samples: 12, distanceFallOff: 1 });
+    gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
+    gtao.blendIntensity = 0.85;
+    composer.addPass(gtao);
     composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.7, 0.92));
+    composer.addPass(new ShaderPass(GradeShader));
     composer.addPass(new OutputPass());
   } catch (err) {
     console.warn('post-processing unavailable, rendering directly', err);
@@ -224,7 +267,7 @@ const medkitTex = makeCanvasTexture(1, (g, w, h) => {
 // ---------- Ground, zone, and world objects ----------
 const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
-  new THREE.MeshStandardMaterial({ map: grassTex, roughness: 1, metalness: 0 })
+  new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 1.4, roughness: 1, metalness: 0 })
 );
 grassTex.repeat.set(84, 84);
 ground.rotation.x = -Math.PI / 2;
@@ -268,7 +311,7 @@ function makeBuilding(r) {
   const height = 60 + Math.round(hash01(r.x, r.y) * 3) * WALL_TILE_H * 0.75;
   const color = BUILDING_COLORS[Math.floor(hash01(r.y, r.x) * BUILDING_COLORS.length)];
   const roofColor = ROOF_COLORS[Math.floor(hash01(r.x + 1, r.y + 2) * ROOF_COLORS.length)];
-  const wall = (span) => new THREE.MeshStandardMaterial({ map: wallTexFor(span, height), color, roughness: 0.85 });
+  const wall = (span) => { const t = wallTexFor(span, height); return new THREE.MeshStandardMaterial({ map: t, bumpMap: t, bumpScale: 2, color, roughness: 0.85 }); };
   const roofMat = new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.7 });
   const sideX = wall(r.h), sideZ = wall(r.w);
   const body = new THREE.Mesh(boxGeo, [sideX, sideX, roofMat, roofMat, sideZ, sideZ]);
@@ -303,7 +346,7 @@ const crateTex = makeCanvasTexture(1, (g, w, h) => {
   g.beginPath(); g.moveTo(16, 16); g.lineTo(w - 16, h - 16); g.stroke();
 }, false, 128);
 const crateGeo = new RoundedBoxGeometry(1, 1, 1, 2, 0.06);
-const matCrate = new THREE.MeshStandardMaterial({ map: crateTex, roughness: 0.8 });
+const matCrate = new THREE.MeshStandardMaterial({ map: crateTex, bumpMap: crateTex, bumpScale: 2.5, roughness: 0.8 });
 // Shipping containers: ribbed steel boxes in a few paint colours. They cannot be broken.
 const containerTex = makeCanvasTexture(1, (g, w, h) => {
   g.fillStyle = '#ffffff';
@@ -360,7 +403,7 @@ function makeCrate(r) {
 const trunkGeo = new THREE.CylinderGeometry(3, 4.5, 48, 10);
 const leafGeo = new THREE.IcosahedronGeometry(1, 2);
 const matTrunk = new THREE.MeshStandardMaterial({ color: 0x9a6a3f, roughness: 0.9 });
-const LEAF_MATS = [0x4fbf4a, 0x66cc55, 0x3fae5a, 0x8bd450].map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 }));
+const LEAF_MATS = [0x4fbf4a, 0x66cc55, 0x3fae5a, 0x8bd450].map(c => addWind(new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 }), 0.05, false));
 function makeTree(r) {
   const g = new THREE.Group();
   const k = 0.85 + hash01(r.x, r.y) * 0.6;
@@ -386,7 +429,29 @@ function makeTree(r) {
 // random numbers so every player sees the same field, and left out of the water.
 let world = { lakes: [], bushes: [] };
 const inWaterAt = (x, y) => world.lakes.some(l => Math.hypot(x - l.x, y - l.y) < l.r);
-const matWater = new THREE.MeshStandardMaterial({ color: 0x2f9be6, roughness: 0.12, metalness: 0.35, transparent: true, opacity: 0.86 });
+// Ripples: a tileable normal map from a few crossing sine waves, scrolled each frame.
+const waterNormals = (() => {
+  const n = 256, c = document.createElement('canvas');
+  c.width = c.height = n;
+  const g = c.getContext('2d'), img = g.createImageData(n, n);
+  const waves = [[3, 1, 1.0], [-2, 4, 0.7], [5, -3, 0.45], [-7, -5, 0.3]];
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    let dx = 0, dy = 0;
+    for (const [kx, ky, a] of waves) {
+      const ph = (2 * Math.PI * (kx * x + ky * y)) / n, d = a * Math.cos(ph);
+      dx += d * kx; dy += d * ky;
+    }
+    const i = (y * n + x) * 4;
+    img.data[i] = 128 + dx * 9; img.data[i + 1] = 128 + dy * 9; img.data[i + 2] = 255; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(14, 14);
+  return t;
+})();
+const matWater = new THREE.MeshStandardMaterial({ color: 0x2a8fd9, roughness: 0.16, metalness: 0.2, transparent: true, opacity: 0.88,
+  normalMap: waterNormals, normalScale: new THREE.Vector2(0.18, 0.18), envMapIntensity: 1.2 });
 const matLakeBed = new THREE.MeshStandardMaterial({ color: 0x1d5f8f, roughness: 1 });
 const matSand = new THREE.MeshStandardMaterial({ color: 0xead9a2, roughness: 1 });
 const waterMeshes = [];
@@ -431,7 +496,7 @@ function buildWorld(w) {
   const tuftGeo = new THREE.ConeGeometry(1.3, 1, 4);
   const perShade = LOW ? 600 : 2200;
   [0x4fae3c, 0x76c94a, 0x9bd85e].forEach((color, c) => {
-    const mesh = new THREE.InstancedMesh(tuftGeo, new THREE.MeshStandardMaterial({ color, roughness: 1 }), perShade);
+    const mesh = new THREE.InstancedMesh(tuftGeo, addWind(new THREE.MeshStandardMaterial({ color, roughness: 1 }), 0.35, true), perShade);
     for (let i = 0; i < perShade; i++) {
       const h = 4 + hash01(i, 71 + c) * 6;
       place(mesh, i, hash01(i, 72 + c) * 2000, hash01(i, 75 + c) * 2000, 1, h, h / 2);
@@ -2618,6 +2683,8 @@ function renderFrame(now, dt, gameMs) {
     updateViewmodel(now);
   }
 
+  WIND.value = now / 1000;
+  waterNormals.offset.set((now / 1000) * 0.012, (now / 1000) * 0.007);
   if (!renderOn) return; // a test has switched drawing off to keep timers accurate
   if (composer && fxOn) composer.render(); else renderer.render(scene, camera);
   drawOverlay(now);

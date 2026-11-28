@@ -528,9 +528,20 @@ const HAIRS = [0x3b2a20, 0x6b3f22, 0xd9a13a, 0xb8432e, 0x22232b, 0x7a5cc9];
 const SHIRTS = [0xe5483f, 0xf08a2e, 0xb04fd0, 0xe04f8a, 0x3f7fe0, 0xf5c518, 0x1d2233, 0x39ffb0];
 const MATE_SHIRT = 0x3fbf5f;
 const matCache = new Map();
+// addRim gives a material a soft sky-coloured rim light, so characters stand out from the world.
+function addRim(mat, strength = 0.55) {
+  mat.onBeforeCompile = sh => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <opaque_fragment>', `
+      float rimF = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 3.0);
+      outgoingLight += vec3(0.75, 0.88, 1.0) * rimF * ${strength.toFixed(2)};
+      #include <opaque_fragment>`);
+  };
+  mat.customProgramCacheKey = () => 'rim' + strength;
+  return mat;
+}
 function flatMat(color, roughness = 0.6) {
   const key = color + ':' + roughness;
-  if (!matCache.has(key)) matCache.set(key, new THREE.MeshStandardMaterial({ color, roughness }));
+  if (!matCache.has(key)) matCache.set(key, addRim(new THREE.MeshStandardMaterial({ color, roughness })));
   return matCache.get(key);
 }
 const pick = (list, h) => list[Math.floor(h * list.length) % list.length];
@@ -539,9 +550,16 @@ const G = {
   hair: new RoundedBoxGeometry(13.8, 6, 12.8, 4, 2.6),
   hairBack: new RoundedBoxGeometry(13.8, 9, 4, 3, 1.8),
   torso: new RoundedBoxGeometry(12, 12, 7.5, 4, 2.4),
-  arm: new RoundedBoxGeometry(4.2, 11, 4.2, 3, 1.6),
-  leg: new RoundedBoxGeometry(5, 10, 5.2, 3, 1.6),
-  shoe: new RoundedBoxGeometry(5.6, 3.2, 8, 3, 1.4),
+  arm: new THREE.CapsuleGeometry(2.1, 6.8, 6, 12),
+  leg: new THREE.CapsuleGeometry(2.5, 5, 6, 12),
+  shoe: new RoundedBoxGeometry(5.6, 2.6, 8, 3, 1.2),
+  sole: new RoundedBoxGeometry(6, 1.2, 8.6, 2, 0.5),
+  collar: new THREE.TorusGeometry(3.6, 0.9, 8, 20).rotateX(Math.PI / 2),
+  belt: new RoundedBoxGeometry(12.4, 1.8, 7.9, 2, 0.8),
+  buckle: new RoundedBoxGeometry(2.6, 2, 0.6, 2, 0.3),
+  pack: new RoundedBoxGeometry(9, 10, 4.2, 3, 1.6),
+  packFlap: new RoundedBoxGeometry(9.4, 3.4, 4.6, 3, 1.2),
+  brow: new RoundedBoxGeometry(3.4, 0.8, 0.8, 2, 0.35),
   hand: new THREE.SphereGeometry(2.5, 12, 10),
   eye: new THREE.SphereGeometry(1, 16, 12),
   smile: new THREE.TorusGeometry(2.1, 0.42, 8, 14, Math.PI),
@@ -553,6 +571,9 @@ const matPupil = new THREE.MeshStandardMaterial({ color: 0x1c1c24, roughness: 0.
 const matMouth = new THREE.MeshStandardMaterial({ color: 0x7a2e2e, roughness: 0.6 });
 const matCheek = new THREE.MeshBasicMaterial({ color: 0xff8f9f, transparent: true, opacity: 0.45 });
 const matShoe = flatMat(0x2e3140, 0.7);
+const matSole = flatMat(0xf2f2f2, 0.8);
+const matBelt = flatMat(0x2a2422, 0.5);
+const matBuckle = new THREE.MeshStandardMaterial({ color: 0xd8b25a, metalness: 0.85, roughness: 0.3 });
 const matToyGun = new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.4, metalness: 0.5 });
 
 const mateMarkerGeo = new THREE.ConeGeometry(4, 8, 4).rotateX(Math.PI);
@@ -586,7 +607,8 @@ function makePlayerMesh(p) {
   const skin = flatMat(look ? SKINS[look[1]] ?? SKINS[0] : pick(SKINS, h), 0.55);
   const hair = flatMat(look ? HAIRS[look[0]] ?? HAIRS[0] : pick(HAIRS, (h * 7) % 1), 0.5);
   const pants = flatMat(pick([0x34497a, 0x4a4f5c, 0x6a4b33], (h * 13) % 1), 0.7);
-  const shirt = new THREE.MeshStandardMaterial({ color: look ? SHIRTS[look[2]] ?? SHIRTS[0] : pick(SHIRTS.slice(0, 5), (h * 3) % 1), roughness: 0.55 });
+  const shirt = addRim(new THREE.MeshStandardMaterial({ color: look ? SHIRTS[look[2]] ?? SHIRTS[0] : pick(SHIRTS.slice(0, 5), (h * 3) % 1), roughness: 0.55 }));
+  const pack = addRim(new THREE.MeshStandardMaterial({ color: shirt.color.clone().multiplyScalar(0.55), roughness: 0.75 }));
 
   const root = new THREE.Group(); // world position and facing
   const body = new THREE.Group(); // lean, bounce, and the downed pose
@@ -605,9 +627,16 @@ function makePlayerMesh(p) {
     return pivot;
   };
   const legL = limb(-3.1, 10, G.leg, pants, 10), legR = limb(3.1, 10, G.leg, pants, 10);
-  mesh(G.shoe, matShoe, 0, -9.4, 1.2, legL);
-  mesh(G.shoe, matShoe, 0, -9.4, 1.2, legR);
+  for (const leg of [legL, legR]) {
+    mesh(G.shoe, matShoe, 0, -9.1, 1.2, leg);
+    mesh(G.sole, matSole, 0, -10.6, 1.2, leg);
+  }
   const torso = mesh(G.torso, shirt, 0, 16, 0);
+  mesh(G.collar, shirt, 0, 22.2, 0);
+  mesh(G.belt, matBelt, 0, 10.8, 0);
+  mesh(G.buckle, matBuckle, 0, 10.8, 4.05);
+  mesh(G.pack, pack, 0, 16.5, -5.6);
+  mesh(G.packFlap, pack, 0, 21, -5.6);
   const armL = limb(-8.2, 21, G.arm, shirt, 11), armR = limb(8.2, 21, G.arm, shirt, 11);
   mesh(G.hand, skin, 0, -11.5, 0, armL);
   mesh(G.hand, skin, 0, -11.5, 0, armR);
@@ -632,6 +661,10 @@ function makePlayerMesh(p) {
     head.add(eye);
     eyes.push(eye);
   }
+  for (const sx of [-1, 1]) {
+    const brow = mesh(G.brow, hair, sx * 3.2, 4.3, 6.1, head);
+    brow.rotation.z = sx * -0.12;
+  }
   const smile = mesh(G.smile, matMouth, 0, -2.6, 6.05, head);
   smile.rotation.z = Math.PI;
   mesh(G.cheek, matCheek, -4.7, -1.9, 6.08, head);
@@ -648,7 +681,7 @@ function makePlayerMesh(p) {
   marker.visible = false;
   root.add(marker);
   root.userData = {
-    body, head, torso, armL, armR, legL, legR, eyes, shirt, tag, marker, name: p.name, clan: p.clan,
+    body, head, torso, armL, armR, legL, legR, eyes, shirt, pack, tag, marker, name: p.name, clan: p.clan,
     enemyColor: shirt.color.getHex(), mate: false, phase: h * 10, down: 0,
     blinkAt: performance.now() + 1500 + h * 3000, facing: null,
   };
@@ -689,6 +722,7 @@ function addHat(head, kind, mesh) {
 function disposeAvatar(root) {
   scene.remove(root);
   root.userData.shirt.dispose();
+  root.userData.pack.dispose();
   root.userData.tag.material.map.dispose();
   root.userData.tag.material.dispose();
 }
@@ -699,6 +733,7 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   if (u.mate !== mate) {
     u.mate = mate;
     u.shirt.color.setHex(mate ? MATE_SHIRT : u.enemyColor);
+    u.pack.color.copy(u.shirt.color).multiplyScalar(0.55);
     root.remove(u.tag);
     u.tag.material.map.dispose();
     u.tag.material.dispose();

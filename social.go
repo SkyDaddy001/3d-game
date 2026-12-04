@@ -25,13 +25,16 @@ func (s *Server) quickMatch(w http.ResponseWriter, r *http.Request) {
 	if !requirePlayer(w, r) {
 		return
 	}
-	// "mode=rounds" asks for a team-versus-team rounds room; anything else is battle royale.
-	rounds := r.FormValue("mode") == "rounds"
+	// "mode=rounds" asks for a team-versus-team rounds room, "mode=rumble" for Rubber Rumble
+	// (which you can drop into mid-match); anything else is battle royale.
+	mode := r.FormValue("mode")
+	rounds, rumble := mode == "rounds", mode == "rumble"
 	s.mu.Lock()
 	var pick *Match
 	for _, m := range s.matches {
 		info := m.Info()
-		if info.Started || info.Private || info.Players >= info.Max || m.Closed() || (info.Mode == "rounds") != rounds {
+		if (info.Started && !(rumble && !m.Over())) || info.Private || info.Players >= info.Max || m.Closed() ||
+			(info.Mode == "rounds") != rounds || (info.Mode == "rumble") != rumble {
 			continue
 		}
 		if pick == nil || m.ID < pick.ID {
@@ -47,6 +50,14 @@ func (s *Server) quickMatch(w http.ResponseWriter, r *http.Request) {
 		if rounds {
 			m.mu.Lock()
 			m.Mode, m.Max = "rounds", 8
+			m.mu.Unlock()
+		}
+		if rumble {
+			m.mu.Lock()
+			m.Mode, m.Max, m.AutoStart = "rumble", 12, 5 // starts itself; bots fill, people drop in
+			if m.FillTo == 0 {
+				m.FillTo = 8
+			}
 			m.mu.Unlock()
 		}
 		s.matches[id] = m

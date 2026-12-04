@@ -66,6 +66,9 @@ func (m *Match) hurt(target, by *Player, d float64, head bool) {
 	}
 	target.HP -= d
 	target.hurtCool = regenDelay
+	if m.duck != nil && m.duck.carrier == target && by != target && target.HP > 0 {
+		m.dropDuck(target, by) // any hit knocks the duck loose
+	}
 	if target.HP > 0 {
 		return
 	}

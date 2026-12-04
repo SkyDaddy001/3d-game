@@ -1566,6 +1566,7 @@ function onState(msg) {
   if (msg.chat?.length) hearChat(msg.chat);
   updateCaptureMarkers(msg.capture);
   updateBombMarkers(msg.bomb);
+  updateDuck(msg.rumble);
   // Other players' shots: a tracer, and the weapon's sound from where it was fired.
   for (const sh of msg.shots ?? []) {
     if (window.__arena) window.__shotsHeard = (window.__shotsHeard || 0) + 1;
@@ -1619,13 +1620,14 @@ function onState(msg) {
 
   startBtn.hidden = msg.started;
   // Once you are out, or the match is over, the next match is one tap away.
-  const out = msg.over || (msg.started && !msg.me.alive && !msg.round);
+  const out = msg.over || (msg.started && !msg.me.alive && !msg.round && !msg.rumble);
   backLink.hidden = !out;
   againBtn.hidden = !out;
   // Rounds rooms let you pick a side while waiting; "Play again" returns to the same kind of match.
   const picking = !msg.started && msg.lobby && msg.lobby.mode === 'rounds';
   sideAlpha.hidden = sideBravo.hidden = !picking;
   if (msg.round || picking) againBtn.setAttribute('hx-vals', '{"mode":"rounds"}');
+  if (msg.rumble) againBtn.setAttribute('hx-vals', '{"mode":"rumble"}');
   if (picking) {
     const l = msg.lobby;
     hud.textContent = `Rounds · ${msg.alive} here · you: ${['no side', 'Alpha', 'Bravo'][l.side]} · Alpha ${l.alpha} · Bravo ${l.bravo}`;
@@ -1639,9 +1641,11 @@ function onState(msg) {
       + (msg.bomb ? ` · ${bombText(msg.bomb)}` : '');
   }
   else if (msg.capture) hud.textContent = captureText(msg.capture);
+  else if (msg.rumble) hud.textContent = rumbleText(msg);
   else if (msg.me.alive) hud.textContent = `Alive: ${msg.alive} · HP ${Math.round(msg.me.hp)}`;
   else hud.textContent = `Eliminated · placed #${msg.me.place}`;
   renderObjectives(msg.capture);
+  if (msg.rumble) renderRumbleBoard(msg.rumble, msg.me.id);
 }
 // ?lag=150 delays everything sent and received by that many milliseconds, to try the game as it
 // would feel on a slow connection.
@@ -2747,6 +2751,91 @@ function siteTagText(b, i) {
   if (b.plantSite === i + 1) return `${site.name} PLANTING ${Math.round(100 * b.planting / BOMB_PLANT_TIME)}%`;
   return site.name;
 }
+// ---------- Rubber Rumble: the golden duck ----------
+function rumbleText(msg) {
+  const r = msg.rumble, secs = Math.ceil(r.left);
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+  const who = r.carrier === msg.me.id ? 'YOU HAVE THE DUCK!' : r.carrier ? 'Duck taken: knock it loose' : 'Duck loose: grab it';
+  return `Rubber Rumble · ${clock} · you ${r.me}/${r.goal} · ${who}`;
+}
+function renderRumbleBoard(r, myId) {
+  const panel = document.getElementById('objectives');
+  if (!panel) return;
+  panel.hidden = false;
+  const rows = r.top.map((t, i) => {
+    const el = document.createElement('div');
+    el.className = 'row' + (i === 0 ? ' score' : '');
+    const a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = `${t.id === r.carrier ? '🦆 ' : ''}${i + 1}. ${t.id === myId ? 'You' : t.name}`;
+    b.textContent = `${t.score}`;
+    el.append(a, b);
+    return el;
+  });
+  panel.replaceChildren(...rows);
+}
+// The duck: a chunky golden rubber duck with a light beam above it, so it can be found from anywhere.
+const duck = (() => {
+  const g = new THREE.Group();
+  const gold = addRim(new THREE.MeshStandardMaterial({ color: 0xffd23a, roughness: 0.35, metalness: 0.15, emissive: 0x3a2a00 }), 0.6);
+  const beakMat = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.45 });
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x15151a, roughness: 0.3 });
+  const body = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), gold);
+  body.scale.set(10, 8, 12);
+  body.position.y = 8;
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(3.5, 7, 12), gold);
+  tail.position.set(0, 13, -11); tail.rotation.x = -0.9;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(6.5, 20, 14), gold);
+  head.position.set(0, 19, 6);
+  const beak = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), beakMat);
+  beak.scale.set(3.6, 1.4, 4.2); beak.position.set(0, 18, 12.5);
+  g.add(body, tail, head, beak);
+  for (const x of [-2.8, 2.8]) {
+    const e = new THREE.Mesh(new THREE.SphereGeometry(1.2, 10, 8), eyeMat);
+    e.position.set(x, 21, 11.2);
+    g.add(e);
+  }
+  for (const m of g.children) m.castShadow = true;
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(4, 10, 400, 16, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.18, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false }));
+  beam.position.y = 200;
+  g.add(beam);
+  g.userData = { beam, spin: 0, lastX: 0, lastY: 0, carrier: 0 };
+  g.visible = false;
+  scene.add(g);
+  return g;
+})();
+function updateDuck(r) {
+  duck.visible = !!r;
+  if (!r) return;
+  const u = duck.userData;
+  if (r.carrier !== u.carrier) { // a grab or a drop: a quick squash pop
+    u.pop = 1;
+    u.carrier = r.carrier;
+  }
+  u.tx = r.duckX; u.ty = r.duckY;
+}
+function animateDuck(now, dt) {
+  const u = duck.userData;
+  if (curr?.rumble) duck.visible = u.carrier !== curr.me.id; // in first person you are holding it
+  if (!duck.visible) return;
+  const holder = u.carrier ? playerMeshes.get(u.carrier) : null;
+  if (holder) {
+    // Carried overhead, bobbing.
+    duck.position.set(holder.position.x, holder.position.y + 40 + Math.sin(now / 160) * 2, holder.position.z);
+    duck.rotation.y = holder.userData.facing ?? 0;
+  } else if (u.tx !== undefined) {
+    const nx = lerp(duck.position.x, u.tx, 0.35), nz = lerp(duck.position.z, u.ty, 0.35);
+    const moved = Math.hypot(nx - duck.position.x, nz - duck.position.z);
+    u.spin += moved * 0.08 + dt * 0.6;
+    duck.position.set(nx, Math.abs(Math.sin(now / 300)) * 3, nz);
+    duck.rotation.y = u.spin;
+  }
+  u.pop = Math.max(0, (u.pop ?? 0) - dt * 4);
+  const s = 1 + Math.sin(u.pop * Math.PI) * 0.35;
+  duck.scale.set(1 / Math.sqrt(s), s, 1 / Math.sqrt(s));
+  u.beam.visible = !holder || u.carrier !== curr?.me?.id;
+}
+
 function updateBombMarkers(b) {
   for (const r of siteRings.values()) r.visible = !!b;
   for (const t of siteTags.values()) t.sprite.visible = !!b;
@@ -2962,7 +3051,7 @@ function drawOverlay(now) {
     glow(C.bad, 12);
     ctx.fillStyle = C.text;
     ctx.font = font(30, 800);
-    ctx.fillText(curr.round ? 'ELIMINATED // BACK NEXT ROUND' : `ELIMINATED // #${curr.me.place}`, VW / 2, VH / 2);
+    ctx.fillText(curr.rumble ? `BONKED // BACK IN ${Math.ceil(curr.rumble.respawn || 0)}` : curr.round ? 'ELIMINATED // BACK NEXT ROUND' : `ELIMINATED // #${curr.me.place}`, VW / 2, VH / 2);
     noGlow();
   }
   // Rounds mode banners: the buy countdown, and who took the round.
@@ -3025,6 +3114,7 @@ function frame(now) {
 // the last frame; gameMs is how far a replay moves forward (unused in a live match).
 function renderFrame(now, dt, gameMs) {
   stepRagdolls(now, dt);
+  animateDuck(now, dt);
   stepPool(SPARKS, Math.min(dt, 0.05));
   stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {

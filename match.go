@@ -19,45 +19,52 @@ const (
 	center       = worldSize / 2
 	playerRadius = 12.0
 	moveSpeed    = 180.0
-	aoiRadius    = 700.0 // interest management: only send entities this close
-	shotRange    = 500.0
-	shotDamage   = 25.0
-	shotCooldown = 0.4
-	zoneDPS      = 5.0
-	pickupRange  = 25.0
-	healAmount   = 30.0
-	maxPlayers   = 100
-	shrinkEvery  = 30.0
-	obstacleN    = 40
-	treeN        = 70
-	startCredits = 1000
-	killReward   = 300
-	cashAmount   = 250
-	ammoPrice    = 200  // refills the reserve of a weapon the player already owns
-	cashShare    = 0.35 // fraction of pickups that are cash rather than medkits
-	treeSize     = 10.0 // side of a tree trunk's collision square
-	crateN       = 54
-	crateSize    = 18.0 // the small crate; see crateKinds for the bigger ones
-	crateHP      = 60.0
-	containerN   = 14
-	containerLen = 84.0 // shipping containers: long, unbreakable cover
-	containerWid = 32.0
-	maxEvents    = 5
-	headRadius   = 5.0 // a shot this close to the center counts as a headshot
-	headDamage   = 100.0
-	bloomPerShot = 0.06 // spread (radians) added per shot
-	bloomMax     = 0.3
-	bloomDecay   = 1.2 // spread (radians per second) recovered while not firing
-	bountyTime   = 8.0 // seconds a killer is revealed to everyone
-	pingTime     = 5.0 // seconds a team ping stays visible
-	pingCooldown = 2.0
-	downedTime   = 20.0 // seconds a downed player can be revived before bleeding out
-	reviveTime   = 3.0  // seconds a teammate must hold revive near a downed player
-	reviveRange  = 60.0
-	regenDelay   = 5.0  // seconds without damage before health starts to recover
-	regenRate    = 10.0 // HP per second while recovering
-	revivedHP    = 30.0
-	minDuos      = 4 // teams of two only form with at least this many players
+
+	// Knockback: a hit pushes the target away from the shooter, scaled by damage, and the push
+	// decays quickly. It slides along walls like walking does, so nobody is shoved through one.
+	knockPerDamage = 3.5   // push speed per point of damage, units per second
+	knockBlast     = 500.0 // push speed at the centre of a grenade blast
+	knockMax       = 400.0 // the most push a player can carry at once
+	knockDecay     = 10.0  // how fast the push fades, per second
+	aoiRadius      = 700.0 // interest management: only send entities this close
+	shotRange      = 500.0
+	shotDamage     = 25.0
+	shotCooldown   = 0.4
+	zoneDPS        = 5.0
+	pickupRange    = 25.0
+	healAmount     = 30.0
+	maxPlayers     = 100
+	shrinkEvery    = 30.0
+	obstacleN      = 40
+	treeN          = 70
+	startCredits   = 1000
+	killReward     = 300
+	cashAmount     = 250
+	ammoPrice      = 200  // refills the reserve of a weapon the player already owns
+	cashShare      = 0.35 // fraction of pickups that are cash rather than medkits
+	treeSize       = 10.0 // side of a tree trunk's collision square
+	crateN         = 54
+	crateSize      = 18.0 // the small crate; see crateKinds for the bigger ones
+	crateHP        = 60.0
+	containerN     = 14
+	containerLen   = 84.0 // shipping containers: long, unbreakable cover
+	containerWid   = 32.0
+	maxEvents      = 5
+	headRadius     = 5.0 // a shot this close to the center counts as a headshot
+	headDamage     = 100.0
+	bloomPerShot   = 0.06 // spread (radians) added per shot
+	bloomMax       = 0.3
+	bloomDecay     = 1.2 // spread (radians per second) recovered while not firing
+	bountyTime     = 8.0 // seconds a killer is revealed to everyone
+	pingTime       = 5.0 // seconds a team ping stays visible
+	pingCooldown   = 2.0
+	downedTime     = 20.0 // seconds a downed player can be revived before bleeding out
+	reviveTime     = 3.0  // seconds a teammate must hold revive near a downed player
+	reviveRange    = 60.0
+	regenDelay     = 5.0  // seconds without damage before health starts to recover
+	regenRate      = 10.0 // HP per second while recovering
+	revivedHP      = 30.0
+	minDuos        = 4 // teams of two only form with at least this many players
 )
 
 // Weapon describes one weapon type. Players carry one magazine and reserve per weapon.
@@ -87,6 +94,7 @@ var weapons = []Weapon{
 }
 
 type Player struct {
+	kbX, kbY    float64 // knockback velocity, units per second
 	ID          int
 	Name        string
 	clan        string // clan tag shown above the player, fixed when they join
@@ -753,6 +761,7 @@ func (m *Match) step(dt float64) {
 		if p.downed {
 			p.crouch, p.Z, p.vz, p.wantJump = false, 0, 0, false
 			p.DX, p.DY = 0, 0
+			p.kbX, p.kbY = 0, 0
 			p.wantShoot, p.wantPing, p.wantReload = false, false, false
 			p.switchTo = 0
 			p.bleed -= dt
@@ -775,8 +784,17 @@ func (m *Match) step(dt float64) {
 			speed *= crouchSpeed
 		}
 		p.updateStance(dt)
-		nx := clamp(p.X+p.DX*speed*dt, 0, worldSize)
-		ny := clamp(p.Y+p.DY*speed*dt, 0, worldSize)
+		kx, ky := p.kbX, p.kbY
+		if p.swim {
+			kx, ky = kx*0.5, ky*0.5
+		}
+		nx := clamp(p.X+(p.DX*speed+kx)*dt, 0, worldSize)
+		ny := clamp(p.Y+(p.DY*speed+ky)*dt, 0, worldSize)
+		fade := math.Exp(-knockDecay * dt)
+		p.kbX, p.kbY = p.kbX*fade, p.kbY*fade
+		if math.Hypot(p.kbX, p.kbY) < 2 {
+			p.kbX, p.kbY = 0, 0
+		}
 		// Slide along obstacles: try each axis independently.
 		if !m.blocked(nx, p.Y) {
 			p.X = nx
@@ -1144,6 +1162,9 @@ func (m *Match) shootRay(p *Player, angle, pitch, reach, dmg, headDmg float64) (
 		d = headDmg
 	}
 	m.hurt(target, p, d, targetHead)
+	if target.Alive && !target.downed {
+		target.knock(target.X-p.X, target.Y-p.Y, d*knockPerDamage)
+	}
 	return true, targetHead
 }
 
@@ -1394,4 +1415,17 @@ func clamp(v, lo, hi float64) float64 {
 		return hi
 	}
 	return v
+}
+
+// knock adds a push of the given speed in the direction (dx, dy), capped at knockMax.
+func (p *Player) knock(dx, dy, speed float64) {
+	l := math.Hypot(dx, dy)
+	if l < 1e-6 || speed <= 0 {
+		return
+	}
+	p.kbX += dx / l * speed
+	p.kbY += dy / l * speed
+	if v := math.Hypot(p.kbX, p.kbY); v > knockMax {
+		p.kbX, p.kbY = p.kbX/v*knockMax, p.kbY/v*knockMax
+	}
 }

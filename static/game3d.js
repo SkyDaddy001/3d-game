@@ -5,6 +5,9 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import * as CANNON from 'cannon-es';
 
 // World units match the server: x and y span 0..2000 on the ground plane.
 // Three.js uses Y as up, so server (x, y) maps to scene (x, height, z = y).
@@ -39,7 +42,7 @@ renderer.setPixelRatio(DPR);
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.2;
+renderer.toneMappingExposure = 1.05;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 document.getElementById('scene-root').appendChild(renderer.domElement);
@@ -48,7 +51,7 @@ const scene = new THREE.Scene();
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 const HORIZON = new THREE.Color(0xd4ecff);
-scene.fog = new THREE.Fog(HORIZON, 700, 3000);
+scene.fog = new THREE.Fog(HORIZON, 1100, 4200); // far, so the arena reads crisp
 scene.background = HORIZON;
 
 const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.5, 6000);
@@ -56,11 +59,11 @@ scene.add(camera);
 
 // A warm key light with a cool sky fill: the classic animated-film outdoor setup.
 const SUN_DIR = new THREE.Vector3(0.55, 0.72, 0.38).normalize();
-const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x8fbf6a, 1.0);
+const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x8fbf6a, 0.8);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffe4b8, 3.2);
+const sun = new THREE.DirectionalLight(0xffe4b8, 3.4);
 sun.castShadow = true;
-sun.shadow.mapSize.set(LOW ? 1024 : 2048, LOW ? 1024 : 2048);
+sun.shadow.mapSize.set(LOW ? 1024 : 4096, LOW ? 1024 : 4096);
 Object.assign(sun.shadow.camera, { left: -320, right: 320, top: 320, bottom: -320, near: 10, far: 2000 });
 sun.shadow.bias = -0.0006;
 sun.shadow.normalBias = 0.8;
@@ -122,14 +125,55 @@ const clouds = new THREE.Group();
   scene.add(clouds);
 }
 
-// Post-processing: a gentle bloom on bright highlights, then tone mapping.
+// Colour grade in linear light before tone mapping: a touch more saturation and contrast,
+// and a soft vignette that draws the eye to the centre.
+const GradeShader = {
+  uniforms: { tDiffuse: { value: null }, saturation: { value: 1.15 }, contrast: { value: 1.1 }, vignette: { value: 0.18 } },
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float saturation, contrast, vignette; varying vec2 vUv;
+    void main() {
+      vec4 c = texture2D(tDiffuse, vUv);
+      float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+      c.rgb = mix(vec3(l), c.rgb, saturation);
+      c.rgb = max(vec3(0.0), (c.rgb - 0.18) * contrast + 0.18);
+      vec2 d = vUv - 0.5;
+      c.rgb *= 1.0 - vignette * smoothstep(0.25, 0.75, dot(d, d) * 2.2);
+      gl_FragColor = c;
+    }`,
+};
+
+// Wind: one shared time uniform that sways grass and leaves in the vertex shader.
+const WIND = { value: 0 };
+function addWind(mat, amp, instanced) {
+  mat.onBeforeCompile = sh => {
+    sh.uniforms.uWind = WIND;
+    sh.vertexShader = 'uniform float uWind;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      vec3 wp = ${instanced ? 'instanceMatrix[3].xyz' : 'modelMatrix[3].xyz'};
+      float sway = sin(uWind * 1.6 + wp.x * 0.013 + wp.z * 0.017) + 0.5 * sin(uWind * 2.9 + wp.z * 0.031);
+      float bend = ${instanced ? 'clamp(position.y + 0.5, 0.0, 1.0)' : 'clamp(position.y * 0.5 + 0.5, 0.0, 1.0)'};
+      transformed.x += sway * ${amp.toFixed(3)} * bend;
+      transformed.z += sway * ${(amp * 0.6).toFixed(3)} * bend;`);
+  };
+  mat.customProgramCacheKey = () => 'wind' + amp + instanced;
+  return mat;
+}
+
+// Post-processing: ambient occlusion, a gentle bloom on bright highlights, grading, then tone mapping.
 let composer = null;
 if (!LOW) {
   try {
     const target = new THREE.WebGLRenderTarget(innerWidth * DPR, innerHeight * DPR, { type: THREE.HalfFloatType, samples: 4 });
     composer = new EffectComposer(renderer, target);
     composer.addPass(new RenderPass(scene, camera));
-    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.7, 0.92));
+    // Ground-contact shadows: ambient occlusion darkens creases, wall bases and under props.
+    const gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+    gtao.updateGtaoMaterial({ radius: 16, distanceExponent: 1.5, thickness: 6, scale: 1, samples: 12, distanceFallOff: 1 });
+    gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
+    gtao.blendIntensity = 0.7;
+    composer.addPass(gtao);
+    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.1, 0.4, 1.0));
+    composer.addPass(new ShaderPass(GradeShader));
     composer.addPass(new OutputPass());
   } catch (err) {
     console.warn('post-processing unavailable, rendering directly', err);
@@ -224,7 +268,20 @@ const medkitTex = makeCanvasTexture(1, (g, w, h) => {
 // ---------- Ground, zone, and world objects ----------
 const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
-  new THREE.MeshStandardMaterial({ map: grassTex, roughness: 1, metalness: 0 })
+  (() => {
+    // Large soft patches of lighter and darker meadow, so the field does not look tiled.
+    const m = new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 0.5, roughness: 1, metalness: 0 });
+    m.onBeforeCompile = sh => {
+      sh.vertexShader = 'varying vec3 vGroundPos;\n' + sh.vertexShader.replace('#include <worldpos_vertex>',
+        '#include <worldpos_vertex>\n vGroundPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      sh.fragmentShader = 'varying vec3 vGroundPos;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
+        vec2 gp = vGroundPos.xz;
+        float n = sin(gp.x * 0.004) * sin(gp.y * 0.005) + 0.5 * sin(gp.x * 0.011 + gp.y * 0.007) + 0.25 * sin(gp.y * 0.023 - gp.x * 0.017);
+        n = n * 0.3 + 0.5;
+        diffuseColor.rgb *= mix(vec3(0.64, 0.78, 0.6), vec3(0.78, 0.9, 0.7), clamp(n, 0.0, 1.0));`);
+    };
+    return m;
+  })()
 );
 grassTex.repeat.set(84, 84);
 ground.rotation.x = -Math.PI / 2;
@@ -235,7 +292,22 @@ scene.add(ground);
 // Zone: a translucent wall, built at unit radius and scaled to the live zone.
 const zoneMesh = new THREE.Mesh(
   new THREE.CylinderGeometry(1, 1, 300, 128, 1, true),
-  new THREE.MeshBasicMaterial({ color: 0xff4a6a, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false, fog: false })
+  new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color(0xff4a6a) } },
+    transparent: true, side: THREE.DoubleSide, depthWrite: false,
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    // An energy barrier: bright at the ground, fading upward, with bands rising through it.
+    fragmentShader: `
+      uniform float uTime; uniform vec3 uColor; varying vec2 vUv;
+      void main() {
+        float t = clamp(1.0 - vUv.y, 0.0, 1.0);
+        float base = t * t * t; // no pow(): pow(0.0, y) is NaN on some drivers, and bloom smears NaN
+        float bands = 0.15 * smoothstep(0.9, 1.0, fract(vUv.y * 3.0 - uTime * 0.25)) * t * t; // faint, so it never streaks the sky
+        float a = base * 0.4 + bands;
+        a = clamp(a, 0.0, 1.0);
+        gl_FragColor = vec4(uColor * (1.0 + bands), a * 0.7);
+      }`,
+  })
 );
 scene.add(zoneMesh);
 
@@ -263,12 +335,29 @@ function wallTexFor(width, height) {
   }
   return wallTexCache.get(key);
 }
+// Building details, shared by every building. All sit flush with the walls or on the roof, so
+// they change nothing about where players can walk or shoot.
+const BD = {
+  door: new RoundedBoxGeometry(1, 1, 1, 2, 0.08),
+  ac: new RoundedBoxGeometry(1, 1, 1, 2, 0.12),
+  fan: new THREE.CylinderGeometry(0.38, 0.38, 1.04, 16),
+  tank: new THREE.CylinderGeometry(1, 1, 1, 20),
+  leg: new THREE.CylinderGeometry(0.6, 0.6, 1, 6),
+  mast: new THREE.CylinderGeometry(0.5, 0.8, 1, 6),
+};
+const matDoor = new THREE.MeshStandardMaterial({ color: 0x5a3b26, roughness: 0.6 });
+const matDoorFrame = new THREE.MeshStandardMaterial({ color: 0xf4efe6, roughness: 0.8 });
+const matDoorGlass = new THREE.MeshStandardMaterial({ color: 0x9fd2ee, roughness: 0.08, metalness: 0.5, envMapIntensity: 1.5 });
+const matAC = new THREE.MeshStandardMaterial({ color: 0xd8dde2, roughness: 0.5, metalness: 0.4 });
+const matFan = new THREE.MeshStandardMaterial({ color: 0x3a4048, roughness: 0.6, metalness: 0.6 });
+const matTank = new THREE.MeshStandardMaterial({ color: 0x8fa3ad, roughness: 0.45, metalness: 0.6 });
+const matStep = new THREE.MeshStandardMaterial({ color: 0xc9c4ba, roughness: 0.95 });
 function makeBuilding(r) {
   const g = new THREE.Group();
   const height = 60 + Math.round(hash01(r.x, r.y) * 3) * WALL_TILE_H * 0.75;
   const color = BUILDING_COLORS[Math.floor(hash01(r.y, r.x) * BUILDING_COLORS.length)];
   const roofColor = ROOF_COLORS[Math.floor(hash01(r.x + 1, r.y + 2) * ROOF_COLORS.length)];
-  const wall = (span) => new THREE.MeshStandardMaterial({ map: wallTexFor(span, height), color, roughness: 0.85 });
+  const wall = (span) => { const t = wallTexFor(span, height); return new THREE.MeshStandardMaterial({ map: t, bumpMap: t, bumpScale: 2, color, roughness: 0.85 }); };
   const roofMat = new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.7 });
   const sideX = wall(r.h), sideZ = wall(r.w);
   const body = new THREE.Mesh(boxGeo, [sideX, sideX, roofMat, roofMat, sideZ, sideZ]);
@@ -283,7 +372,37 @@ function makeBuilding(r) {
   const trim = new THREE.Mesh(boxGeo, new THREE.MeshStandardMaterial({ color: 0xfffaf0, roughness: 0.9 }));
   trim.scale.set(r.w + 3, 5, r.h + 3);
   trim.position.y = 2.5;
-  for (const m of [body, roof, cap, trim]) { m.castShadow = true; m.receiveShadow = true; g.add(m); }
+  const parts = [body, roof, cap, trim];
+  const add = (geo, mat, sx, sy, sz, x, y, z) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.scale.set(sx, sy, sz);
+    m.position.set(x, y, z);
+    parts.push(m);
+    return m;
+  };
+  // A front door on one of the long faces, with a frame, glass panel, awning and step.
+  const front = hash01(r.x, r.y + 3) < 0.5 ? 1 : -1, fz = front * (r.h / 2);
+  const dx = (hash01(r.x + 7, r.y) - 0.5) * Math.max(0, r.w - 40);
+  add(BD.door, matDoorFrame, 18, 27, 1.6, dx, 13.5, fz + front * 0.6);
+  add(BD.door, matDoor, 14, 24, 1.6, dx, 12, fz + front * 1.1);
+  add(BD.door, matDoorGlass, 8, 8, 1.6, dx, 17, fz + front * 1.4);
+  add(BD.door, roofMat, 24, 1.6, 8, dx, 28.5, fz + front * 4);
+  add(BD.door, matStep, 22, 2, 6, dx, 1, fz + front * 3);
+  // Rooftop clutter: air-conditioning units, and a water tank and antenna on bigger roofs.
+  const top = height + 5;
+  const units = 1 + Math.floor(hash01(r.y, r.x + 5) * 3);
+  for (let i = 0; i < units; i++) {
+    const ux = (hash01(i, r.x) - 0.5) * (r.w - 24), uz = (hash01(r.y, i) - 0.5) * (r.h - 24);
+    add(BD.ac, matAC, 10, 7, 8, ux, top + 3.5, uz);
+    add(BD.fan, matFan, 6, 0.6, 6, ux, top + 7.1, uz).rotation.set(0, 0, 0);
+  }
+  if (r.w * r.h > 5000) {
+    const tx = -r.w * 0.28, tz = r.h * 0.22;
+    add(BD.tank, matTank, 9, 14, 9, tx, top + 13, tz);
+    for (const [lx, lz] of [[-6, -6], [6, -6], [-6, 6], [6, 6]]) add(BD.leg, matFan, 1, 6, 1, tx + lx, top + 3, tz + lz);
+    add(BD.mast, matFan, 1, 30, 1, r.w * 0.32, top + 15, -r.h * 0.3);
+  }
+  for (const m of parts) { m.castShadow = true; m.receiveShadow = true; g.add(m); }
   g.position.set(r.x + r.w / 2, 0, r.y + r.h / 2);
   return g;
 }
@@ -303,7 +422,7 @@ const crateTex = makeCanvasTexture(1, (g, w, h) => {
   g.beginPath(); g.moveTo(16, 16); g.lineTo(w - 16, h - 16); g.stroke();
 }, false, 128);
 const crateGeo = new RoundedBoxGeometry(1, 1, 1, 2, 0.06);
-const matCrate = new THREE.MeshStandardMaterial({ map: crateTex, roughness: 0.8 });
+const matCrate = new THREE.MeshStandardMaterial({ map: crateTex, bumpMap: crateTex, bumpScale: 2.5, roughness: 0.8 });
 // Shipping containers: ribbed steel boxes in a few paint colours. They cannot be broken.
 const containerTex = makeCanvasTexture(1, (g, w, h) => {
   g.fillStyle = '#ffffff';
@@ -360,19 +479,35 @@ function makeCrate(r) {
 const trunkGeo = new THREE.CylinderGeometry(3, 4.5, 48, 10);
 const leafGeo = new THREE.IcosahedronGeometry(1, 2);
 const matTrunk = new THREE.MeshStandardMaterial({ color: 0x9a6a3f, roughness: 0.9 });
-const LEAF_MATS = [0x4fbf4a, 0x66cc55, 0x3fae5a, 0x8bd450].map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 }));
+const LEAF_MATS = [0x4fbf4a, 0x66cc55, 0x3fae5a, 0x8bd450].map(c => addWind(new THREE.MeshStandardMaterial({ color: c, roughness: 0.85 }), 0.05, false));
+const pineGeo = new THREE.ConeGeometry(1, 1, 9);
+const PINE_MATS = [0x2f7d4a, 0x3a8f55].map(c => addWind(new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true }), 0.03, false));
 function makeTree(r) {
   const g = new THREE.Group();
   const k = 0.85 + hash01(r.x, r.y) * 0.6;
-  const mat = LEAF_MATS[Math.floor(hash01(r.y, r.x) * LEAF_MATS.length)];
+  const shade = Math.floor(hash01(r.y, r.x) * LEAF_MATS.length);
+  const mat = LEAF_MATS[shade], light = LEAF_MATS[(shade + 1) % LEAF_MATS.length];
   const trunk = new THREE.Mesh(trunkGeo, matTrunk);
   trunk.position.y = 24;
   g.add(trunk);
-  for (const [x, y, z, s] of [[0, 64, 0, 22], [-13, 54, 6, 15], [12, 56, -7, 16], [2, 53, 13, 13]]) {
-    const leaf = new THREE.Mesh(leafGeo, mat);
-    leaf.scale.set(s, s * 0.9, s);
-    leaf.position.set(x, y, z);
-    g.add(leaf);
+  if (hash01(r.x + 3, r.y + 11) < 0.35) {
+    // Pine: three stacked cones, widest at the bottom.
+    const pm = PINE_MATS[shade % PINE_MATS.length];
+    for (const [y, rad, hgt] of [[46, 24, 34], [64, 18, 30], [80, 11, 24]]) {
+      const c = new THREE.Mesh(pineGeo, pm);
+      c.scale.set(rad, hgt, rad);
+      c.position.y = y;
+      g.add(c);
+    }
+  } else {
+    // Round tree: a cluster of leaf blobs in two shades, the lighter ones on top where the sun hits.
+    for (const [x, y, z, s, up] of [[0, 64, 0, 22, 1], [-13, 54, 6, 15, 0], [12, 56, -7, 16, 0], [2, 53, 13, 13, 0],
+      [-6, 72, -5, 13, 1], [8, 70, 6, 12, 1], [-11, 61, -10, 11, 0]]) {
+      const leaf = new THREE.Mesh(leafGeo, up ? light : mat);
+      leaf.scale.set(s, s * 0.9, s);
+      leaf.position.set(x, y, z);
+      g.add(leaf);
+    }
   }
   g.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
   g.scale.setScalar(k);
@@ -386,7 +521,29 @@ function makeTree(r) {
 // random numbers so every player sees the same field, and left out of the water.
 let world = { lakes: [], bushes: [] };
 const inWaterAt = (x, y) => world.lakes.some(l => Math.hypot(x - l.x, y - l.y) < l.r);
-const matWater = new THREE.MeshStandardMaterial({ color: 0x2f9be6, roughness: 0.12, metalness: 0.35, transparent: true, opacity: 0.86 });
+// Ripples: a tileable normal map from a few crossing sine waves, scrolled each frame.
+const waterNormals = (() => {
+  const n = 256, c = document.createElement('canvas');
+  c.width = c.height = n;
+  const g = c.getContext('2d'), img = g.createImageData(n, n);
+  const waves = [[3, 1, 1.0], [-2, 4, 0.7], [5, -3, 0.45], [-7, -5, 0.3]];
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    let dx = 0, dy = 0;
+    for (const [kx, ky, a] of waves) {
+      const ph = (2 * Math.PI * (kx * x + ky * y)) / n, d = a * Math.cos(ph);
+      dx += d * kx; dy += d * ky;
+    }
+    const i = (y * n + x) * 4;
+    img.data[i] = 128 + dx * 9; img.data[i + 1] = 128 + dy * 9; img.data[i + 2] = 255; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(14, 14);
+  return t;
+})();
+const matWater = new THREE.MeshStandardMaterial({ color: 0x2a8fd9, roughness: 0.16, metalness: 0.2, transparent: true, opacity: 0.88,
+  normalMap: waterNormals, normalScale: new THREE.Vector2(0.18, 0.18), envMapIntensity: 1.2 });
 const matLakeBed = new THREE.MeshStandardMaterial({ color: 0x1d5f8f, roughness: 1 });
 const matSand = new THREE.MeshStandardMaterial({ color: 0xead9a2, roughness: 1 });
 const waterMeshes = [];
@@ -427,11 +584,40 @@ function buildWorld(w) {
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
   };
-  // Grass tufts: thin blades in three greens.
-  const tuftGeo = new THREE.ConeGeometry(1.3, 1, 4);
+  // Grass clumps: five curved blades each, dark at the root and light at the tip. Normals point
+  // up so the clump is lit like the ground it grows from.
+  const tuftGeo = (() => {
+    const pos = [], col = [], nor = [], idx = [];
+    for (let b = 0; b < 5; b++) {
+      const a = (b / 5) * Math.PI * 2 + 0.4, lean = 0.35 + (b % 2) * 0.2, w = 0.55;
+      const dx = Math.cos(a), dz = Math.sin(a), px = -dz, pz = dx;
+      const start = pos.length / 3;
+      for (let k = 0; k <= 3; k++) {
+        const t = k / 3, half = w * (1 - t * 0.9), out = lean * t * t * 2.2;
+        for (const side of [-1, 1]) {
+          pos.push(dx * out + px * half * side, t - 0.5, dz * out + pz * half * side);
+          const shade = 0.6 + 0.36 * t;
+          col.push(shade, shade, shade);
+          nor.push(0, 1, 0);
+        }
+      }
+      for (let k = 0; k < 3; k++) {
+        const i = start + k * 2;
+        // Both windings, single-sided: a double-sided blade would light its back face from below.
+        idx.push(i, i + 1, i + 2, i + 1, i + 3, i + 2, i, i + 2, i + 1, i + 1, i + 2, i + 3);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+    g.setIndex(idx);
+    g.scale(2.2, 1, 2.2);
+    return g;
+  })();
   const perShade = LOW ? 600 : 2200;
-  [0x4fae3c, 0x76c94a, 0x9bd85e].forEach((color, c) => {
-    const mesh = new THREE.InstancedMesh(tuftGeo, new THREE.MeshStandardMaterial({ color, roughness: 1 }), perShade);
+  [0x3f9a32, 0x5fb03c, 0x7dbf48].forEach((color, c) => {
+    const mesh = new THREE.InstancedMesh(tuftGeo, addWind(new THREE.MeshStandardMaterial({ color, roughness: 1, vertexColors: true }), 0.35, true), perShade);
     for (let i = 0; i < perShade; i++) {
       const h = 4 + hash01(i, 71 + c) * 6;
       place(mesh, i, hash01(i, 72 + c) * 2000, hash01(i, 75 + c) * 2000, 1, h, h / 2);
@@ -445,6 +631,17 @@ function buildWorld(w) {
     for (let i = 0; i < 260; i++) place(mesh, i, hash01(i, 40 + f) * 2000, hash01(i, 50 + f) * 2000, 1, 0.7, 1.6);
     scene.add(mesh);
   });
+  // Rocks: ankle-high decoration, kept low so nobody mistakes them for cover.
+  const rockCount = LOW ? 80 : 240;
+  const rocks = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ color: 0x9a9a92, roughness: 0.95, flatShading: true }), rockCount);
+  for (let i = 0; i < rockCount; i++) {
+    const r = 1.5 + hash01(i, 91) * 3.5;
+    place(rocks, i, hash01(i, 92) * 2000, hash01(i, 93) * 2000, r, r * 0.55, r * 0.15);
+    rocks.setColorAt(i, new THREE.Color().setHSL(0.1, 0.05, 0.5 + hash01(i, 94) * 0.2));
+  }
+  rocks.castShadow = rocks.receiveShadow = true;
+  scene.add(rocks);
 }
 
 const playerMeshes = new Map();
@@ -453,6 +650,71 @@ const obstacleMeshes = new Map();
 const beaconMeshes = new Map();
 const pingMeshes = [];
 const tracers = [];
+
+// ---------- Particles: muzzle bursts, impact sparks and dust ----------
+// Two fixed pools of points (bright additive sparks, soft dust), recycled oldest-first, so effects
+// never allocate during play.
+const dotTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d'), grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.4, 'rgba(255,255,255,0.6)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+function makePool(n, size, additive) {
+  const pos = new Float32Array(n * 3).fill(-9999), col = new Float32Array(n * 4);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  const mat = new THREE.PointsMaterial({ size, map: dotTex, vertexColors: true, transparent: true, depthWrite: false,
+    blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, fog: false });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  pts.renderOrder = 4;
+  scene.add(pts);
+  return { pts, pos, col, vel: new Float32Array(n * 3), life: new Float32Array(n), max: new Float32Array(n), rgb: new Float32Array(n * 3), grav: new Float32Array(n), n, next: 0 };
+}
+const SPARKS = makePool(LOW ? 160 : 420, 2.6, true), DUST = makePool(LOW ? 60 : 160, 10, false);
+function emit(pool, at, count, color, speed, life, gravity, dir = null, spread = 1) {
+  const c = new THREE.Color(color);
+  for (let k = 0; k < count; k++) {
+    const i = pool.next;
+    pool.next = (pool.next + 1) % pool.n;
+    let vx = Math.random() * 2 - 1, vy = Math.random() * 2 - 1, vz = Math.random() * 2 - 1;
+    if (dir) { vx = dir.x + vx * spread; vy = dir.y + vy * spread; vz = dir.z + vz * spread; }
+    const l = Math.hypot(vx, vy, vz) || 1, sp = speed * (0.5 + Math.random() * 0.7);
+    pool.pos.set([at.x, at.y, at.z], i * 3);
+    pool.vel.set([(vx / l) * sp, (vy / l) * sp, (vz / l) * sp], i * 3);
+    pool.rgb.set([c.r, c.g, c.b], i * 3);
+    pool.life[i] = pool.max[i] = life * (0.7 + Math.random() * 0.6);
+    pool.grav[i] = gravity;
+  }
+}
+function stepPool(pool, dt) {
+  for (let i = 0; i < pool.n; i++) {
+    if (pool.life[i] <= 0) { pool.col[i * 4 + 3] = 0; continue; }
+    pool.life[i] -= dt;
+    const f = Math.max(0, pool.life[i] / pool.max[i]);
+    pool.vel[i * 3 + 1] -= pool.grav[i] * dt;
+    for (let a = 0; a < 3; a++) pool.pos[i * 3 + a] += pool.vel[i * 3 + a] * dt;
+    if (pool.pos[i * 3 + 1] < 0.5) { pool.pos[i * 3 + 1] = 0.5; pool.vel[i * 3 + 1] *= -0.3; }
+    pool.col.set([pool.rgb[i * 3] * f, pool.rgb[i * 3 + 1] * f, pool.rgb[i * 3 + 2] * f, f], i * 4);
+  }
+  pool.pts.geometry.attributes.position.needsUpdate = true;
+  pool.pts.geometry.attributes.color.needsUpdate = true;
+}
+// shotFX: a muzzle burst where a shot leaves the gun, and sparks and dust where it stops.
+function shotFX(from, to) {
+  const dir = to.clone().sub(from).normalize();
+  emit(SPARKS, from, 6, 0xffc46a, 160, 0.07, 0, dir, 0.5);
+  const back = dir.clone().negate();
+  emit(SPARKS, to, 10, 0xffa040, 140, 0.28, 400, back, 0.9);
+  emit(DUST, to, 4, 0xcfc6b4, 18, 0.5, -6, back, 1);
+}
 
 // ---------- Characters ----------
 // Stylized avatars: a big head with blinking eyes, pivoted limbs for a run cycle, and colors
@@ -463,9 +725,20 @@ const HAIRS = [0x3b2a20, 0x6b3f22, 0xd9a13a, 0xb8432e, 0x22232b, 0x7a5cc9];
 const SHIRTS = [0xe5483f, 0xf08a2e, 0xb04fd0, 0xe04f8a, 0x3f7fe0, 0xf5c518, 0x1d2233, 0x39ffb0];
 const MATE_SHIRT = 0x3fbf5f;
 const matCache = new Map();
+// addRim gives a material a soft sky-coloured rim light, so characters stand out from the world.
+function addRim(mat, strength = 0.55) {
+  mat.onBeforeCompile = sh => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <opaque_fragment>', `
+      float rimF = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 3.0);
+      outgoingLight += vec3(0.75, 0.88, 1.0) * rimF * ${strength.toFixed(2)};
+      #include <opaque_fragment>`);
+  };
+  mat.customProgramCacheKey = () => 'rim' + strength;
+  return mat;
+}
 function flatMat(color, roughness = 0.6) {
   const key = color + ':' + roughness;
-  if (!matCache.has(key)) matCache.set(key, new THREE.MeshStandardMaterial({ color, roughness }));
+  if (!matCache.has(key)) matCache.set(key, addRim(new THREE.MeshStandardMaterial({ color, roughness })));
   return matCache.get(key);
 }
 const pick = (list, h) => list[Math.floor(h * list.length) % list.length];
@@ -474,9 +747,16 @@ const G = {
   hair: new RoundedBoxGeometry(13.8, 6, 12.8, 4, 2.6),
   hairBack: new RoundedBoxGeometry(13.8, 9, 4, 3, 1.8),
   torso: new RoundedBoxGeometry(12, 12, 7.5, 4, 2.4),
-  arm: new RoundedBoxGeometry(4.2, 11, 4.2, 3, 1.6),
-  leg: new RoundedBoxGeometry(5, 10, 5.2, 3, 1.6),
-  shoe: new RoundedBoxGeometry(5.6, 3.2, 8, 3, 1.4),
+  arm: new THREE.CapsuleGeometry(2.1, 6.8, 6, 12),
+  leg: new THREE.CapsuleGeometry(2.5, 5, 6, 12),
+  shoe: new RoundedBoxGeometry(5.6, 2.6, 8, 3, 1.2),
+  sole: new RoundedBoxGeometry(6, 1.2, 8.6, 2, 0.5),
+  collar: new THREE.TorusGeometry(3.6, 0.9, 8, 20).rotateX(Math.PI / 2),
+  belt: new RoundedBoxGeometry(12.4, 1.8, 7.9, 2, 0.8),
+  buckle: new RoundedBoxGeometry(2.6, 2, 0.6, 2, 0.3),
+  pack: new RoundedBoxGeometry(9, 10, 4.2, 3, 1.6),
+  packFlap: new RoundedBoxGeometry(9.4, 3.4, 4.6, 3, 1.2),
+  brow: new RoundedBoxGeometry(3.4, 0.8, 0.8, 2, 0.35),
   hand: new THREE.SphereGeometry(2.5, 12, 10),
   eye: new THREE.SphereGeometry(1, 16, 12),
   smile: new THREE.TorusGeometry(2.1, 0.42, 8, 14, Math.PI),
@@ -488,6 +768,9 @@ const matPupil = new THREE.MeshStandardMaterial({ color: 0x1c1c24, roughness: 0.
 const matMouth = new THREE.MeshStandardMaterial({ color: 0x7a2e2e, roughness: 0.6 });
 const matCheek = new THREE.MeshBasicMaterial({ color: 0xff8f9f, transparent: true, opacity: 0.45 });
 const matShoe = flatMat(0x2e3140, 0.7);
+const matSole = flatMat(0xf2f2f2, 0.8);
+const matBelt = flatMat(0x2a2422, 0.5);
+const matBuckle = new THREE.MeshStandardMaterial({ color: 0xd8b25a, metalness: 0.85, roughness: 0.3 });
 const matToyGun = new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.4, metalness: 0.5 });
 
 const mateMarkerGeo = new THREE.ConeGeometry(4, 8, 4).rotateX(Math.PI);
@@ -521,7 +804,8 @@ function makePlayerMesh(p) {
   const skin = flatMat(look ? SKINS[look[1]] ?? SKINS[0] : pick(SKINS, h), 0.55);
   const hair = flatMat(look ? HAIRS[look[0]] ?? HAIRS[0] : pick(HAIRS, (h * 7) % 1), 0.5);
   const pants = flatMat(pick([0x34497a, 0x4a4f5c, 0x6a4b33], (h * 13) % 1), 0.7);
-  const shirt = new THREE.MeshStandardMaterial({ color: look ? SHIRTS[look[2]] ?? SHIRTS[0] : pick(SHIRTS.slice(0, 5), (h * 3) % 1), roughness: 0.55 });
+  const shirt = addRim(new THREE.MeshStandardMaterial({ color: look ? SHIRTS[look[2]] ?? SHIRTS[0] : pick(SHIRTS.slice(0, 5), (h * 3) % 1), roughness: 0.55 }));
+  const pack = addRim(new THREE.MeshStandardMaterial({ color: shirt.color.clone().multiplyScalar(0.55), roughness: 0.75 }));
 
   const root = new THREE.Group(); // world position and facing
   const body = new THREE.Group(); // lean, bounce, and the downed pose
@@ -540,9 +824,16 @@ function makePlayerMesh(p) {
     return pivot;
   };
   const legL = limb(-3.1, 10, G.leg, pants, 10), legR = limb(3.1, 10, G.leg, pants, 10);
-  mesh(G.shoe, matShoe, 0, -9.4, 1.2, legL);
-  mesh(G.shoe, matShoe, 0, -9.4, 1.2, legR);
+  for (const leg of [legL, legR]) {
+    mesh(G.shoe, matShoe, 0, -9.1, 1.2, leg);
+    mesh(G.sole, matSole, 0, -10.6, 1.2, leg);
+  }
   const torso = mesh(G.torso, shirt, 0, 16, 0);
+  mesh(G.collar, shirt, 0, 22.2, 0);
+  mesh(G.belt, matBelt, 0, 10.8, 0);
+  mesh(G.buckle, matBuckle, 0, 10.8, 4.05);
+  mesh(G.pack, pack, 0, 16.5, -5.6);
+  mesh(G.packFlap, pack, 0, 21, -5.6);
   const armL = limb(-8.2, 21, G.arm, shirt, 11), armR = limb(8.2, 21, G.arm, shirt, 11);
   mesh(G.hand, skin, 0, -11.5, 0, armL);
   mesh(G.hand, skin, 0, -11.5, 0, armR);
@@ -567,6 +858,10 @@ function makePlayerMesh(p) {
     head.add(eye);
     eyes.push(eye);
   }
+  for (const sx of [-1, 1]) {
+    const brow = mesh(G.brow, hair, sx * 3.2, 4.3, 6.1, head);
+    brow.rotation.z = sx * -0.12;
+  }
   const smile = mesh(G.smile, matMouth, 0, -2.6, 6.05, head);
   smile.rotation.z = Math.PI;
   mesh(G.cheek, matCheek, -4.7, -1.9, 6.08, head);
@@ -583,7 +878,7 @@ function makePlayerMesh(p) {
   marker.visible = false;
   root.add(marker);
   root.userData = {
-    body, head, torso, armL, armR, legL, legR, eyes, shirt, tag, marker, name: p.name, clan: p.clan,
+    body, head, torso, armL, armR, legL, legR, eyes, shirt, pack, tag, marker, name: p.name, clan: p.clan,
     enemyColor: shirt.color.getHex(), mate: false, phase: h * 10, down: 0,
     blinkAt: performance.now() + 1500 + h * 3000, facing: null,
   };
@@ -621,9 +916,101 @@ function addHat(head, kind, mesh) {
   }
 }
 
+// ---------- Ragdolls: cosmetic physics when a player is eliminated ----------
+// The avatar's own body, head, arms and legs become rigid bodies joined at the neck, shoulders
+// and hips, launched away from whoever got the elimination. Only this browser sees them, so
+// they never affect the match.
+const physWorld = new CANNON.World({ gravity: new CANNON.Vec3(0, -420, 0) });
+physWorld.broadphase = new CANNON.SAPBroadphase(physWorld);
+physWorld.allowSleep = true;
+physWorld.addBody(new CANNON.Body({ mass: 0, shape: new CANNON.Plane(),
+  quaternion: new CANNON.Quaternion().setFromEuler(-Math.PI / 2, 0, 0) }));
+const staticRects = new Set(); // obstacles already added to the physics world
+function addStaticsNear(x, z, radius) {
+  for (const r of curr?.obstacles ?? []) {
+    const key = `${r.x},${r.y},${r.w},${r.h}`;
+    if (staticRects.has(key)) continue;
+    const cx = r.x + r.w / 2, cz = r.y + r.h / 2;
+    if (Math.hypot(cx - x, cz - z) > radius + Math.max(r.w, r.h)) continue;
+    staticRects.add(key);
+    const tall = r.k === 'tree' ? 60 : r.k === 'crate' ? r.w : r.k === 'container' ? 26 : 80;
+    const b = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(r.w / 2, tall / 2, r.h / 2)) });
+    b.position.set(cx, tall / 2, cz);
+    physWorld.addBody(b);
+  }
+}
+const ragdolls = [];
+const RAGDOLL_LIFE = 5000;
+function spawnRagdoll(root, from) {
+  const u = root.userData;
+  root.updateMatrixWorld(true);
+  addStaticsNear(root.position.x, root.position.z, 200);
+  // [part, half extents of its box, mass]; the body group carries the torso, belt and backpack.
+  const spec = [[u.body, [6.5, 7, 4.5], 4], [u.head, [6, 6, 6], 1.5], [u.armL, [2.2, 5.5, 2.2], 0.6],
+    [u.armR, [2.2, 5.5, 2.2], 0.6], [u.legL, [2.6, 5.5, 2.6], 1], [u.legR, [2.6, 5.5, 2.6], 1]];
+  const box = new THREE.Box3(), v = new THREE.Vector3(), q = new THREE.Quaternion();
+  const away = new THREE.Vector3(root.position.x - (from?.x ?? root.position.x - Math.sin(u.facing)), 0,
+    root.position.z - (from?.z ?? root.position.z - Math.cos(u.facing))).normalize();
+  const parts = [];
+  // Detach the limbs first, so the torso's bounding box is the torso alone.
+  for (const [obj] of spec.slice(1)) scene.attach(obj);
+  for (const [obj, half, mass] of spec) {
+    if (obj === u.body) scene.attach(obj);
+    obj.updateMatrixWorld(true);
+    box.setFromObject(obj).getCenter(v);
+    obj.getWorldQuaternion(q);
+    const b = new CANNON.Body({ mass, shape: new CANNON.Box(new CANNON.Vec3(...half)), linearDamping: 0.05, angularDamping: 0.2 });
+    b.position.set(v.x, v.y, v.z);
+    b.quaternion.set(q.x, q.y, q.z, q.w);
+    const kick = 140 + Math.random() * 60;
+    b.velocity.set(away.x * kick + (Math.random() - 0.5) * 40, 120 + Math.random() * 60, away.z * kick + (Math.random() - 0.5) * 40);
+    b.angularVelocity.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
+    physWorld.addBody(b);
+    // Where the part's own origin sits in the body's frame, so it can follow the body.
+    const offset = b.pointToLocalFrame(new CANNON.Vec3(obj.position.x, obj.position.y, obj.position.z));
+    parts.push({ obj, b, offset });
+  }
+  const torso = parts[0].b;
+  const joint = (i, obj) => {
+    const w = obj.position; // the limb's pivot: neck, shoulder or hip
+    const p = new CANNON.Vec3(w.x, w.y, w.z);
+    physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(p), parts[i].b, parts[i].b.pointToLocalFrame(p)));
+  };
+  // The head pivots at the neck, a little below its centre.
+  const neck = new THREE.Vector3(); parts[1].obj.getWorldPosition(neck); neck.y -= 5;
+  const np = new CANNON.Vec3(neck.x, neck.y, neck.z);
+  physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(np), parts[1].b, parts[1].b.pointToLocalFrame(np)));
+  for (let i = 2; i < parts.length; i++) joint(i, parts[i].obj);
+  u.tag.visible = false;
+  ragdolls.push({ root, parts, until: performance.now() + RAGDOLL_LIFE });
+}
+function stepRagdolls(now, dt) {
+  if (!ragdolls.length) return;
+  physWorld.step(1 / 60, Math.min(dt, 0.05), 3);
+  for (let i = ragdolls.length - 1; i >= 0; i--) {
+    const r = ragdolls[i];
+    const sink = Math.max(0, (now - (r.until - 800)) / 800) * 20; // sink into the ground at the end
+    for (const { obj, b, offset } of r.parts) {
+      const p = b.pointToWorldFrame(offset);
+      obj.position.set(p.x, p.y - sink, p.z);
+      obj.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+    }
+    if (now > r.until) {
+      for (const { obj, b } of r.parts) {
+        scene.remove(obj);
+        for (const c of physWorld.constraints.filter(c => c.bodyA === b || c.bodyB === b)) physWorld.removeConstraint(c);
+        physWorld.removeBody(b);
+      }
+      disposeAvatar(r.root);
+      ragdolls.splice(i, 1);
+    }
+  }
+}
+
 function disposeAvatar(root) {
   scene.remove(root);
   root.userData.shirt.dispose();
+  root.userData.pack.dispose();
   root.userData.tag.material.map.dispose();
   root.userData.tag.material.dispose();
 }
@@ -634,6 +1021,7 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   if (u.mate !== mate) {
     u.mate = mate;
     u.shirt.color.setHex(mate ? MATE_SHIRT : u.enemyColor);
+    u.pack.color.copy(u.shirt.color).multiplyScalar(0.55);
     root.remove(u.tag);
     u.tag.material.map.dispose();
     u.tag.material.dispose();
@@ -652,6 +1040,31 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   const diff = Math.atan2(Math.sin(want - u.facing), Math.cos(want - u.facing));
   u.facing += diff * Math.min(1, dt * 14);
   root.rotation.y = u.facing;
+
+  // Rubber wobble: springs driven by the player's own acceleration and turning. The body leans
+  // against acceleration and overshoots, the head lags behind, and the free arm flops.
+  const sdt = Math.min(dt, 0.05);
+  if (u.wob === undefined) u.wob = { px: root.position.x, pz: root.position.z, vx: 0, vz: 0, lx: 0, lxv: 0, lz: 0, lzv: 0, sq: 0, sqv: 0, z: p.z ?? 0, hp: p.hp, turn: 0 };
+  const w = u.wob;
+  if (sdt > 0) {
+    const vx = (root.position.x - w.px) / sdt, vz = (root.position.z - w.pz) / sdt;
+    const ax = clamp((vx - w.vx) / sdt, -3000, 3000), az = clamp((vz - w.vz) / sdt, -3000, 3000);
+    w.px = root.position.x; w.pz = root.position.z; w.vx = vx; w.vz = vz;
+    const fx = Math.sin(u.facing), fz = Math.cos(u.facing);
+    const fwdAcc = ax * fx + az * fz, sideAcc = ax * fz - az * fx;
+    w.turn = lerp(w.turn, diff / sdt, 0.2);
+    const spring = (x, v, target, k, c) => { v += ((target - x) * k - v * c) * sdt; return [x + v * sdt, v]; };
+    [w.lx, w.lxv] = spring(w.lx, w.lxv, clamp(-fwdAcc * 0.0004, -0.35, 0.35), 140, 7);
+    [w.lz, w.lzv] = spring(w.lz, w.lzv, clamp(sideAcc * 0.0004 - w.turn * 0.03, -0.35, 0.35), 140, 7);
+    // Squash and stretch: stretch on take-off, squash on landing and when hit.
+    const z = p.z ?? 0;
+    if (w.z < 1 && z >= 1) w.sqv += 4;
+    if (w.z > 3 && z < 1) w.sqv -= 7;
+    if (p.hp < w.hp - 0.5) { w.sqv -= 5; w.lxv -= 6; }
+    w.z = z; w.hp = p.hp;
+    [w.sq, w.sqv] = spring(w.sq, w.sqv, 0, 220, 9);
+    w.sq = clamp(w.sq, -0.35, 0.35);
+  }
 
   const run = clamp(speed / 180, 0, 1);
   // Footsteps you can hear and place: one every 48 units walked. Crouching is silent.
@@ -681,6 +1094,17 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   // Swimmers sit low in the water: only the head and shoulders show.
   u.sink = lerp(u.sink ?? 0, p.swim ? 1 : 0, Math.min(1, dt * 10));
   u.body.position.y -= 22 * u.sink;
+
+  // Apply the wobble on top of the walk cycle (not while downed: then the ragdoll pose wins).
+  const alive = 1 - u.down;
+  u.body.rotation.x += w.lx * alive;
+  u.body.rotation.z = w.lz * alive;
+  u.head.rotation.x = -w.lx * 1.1 * alive;
+  u.head.rotation.z += -w.lz * 1.4 * alive;
+  u.armL.rotation.z = (w.lz * 2.2 + Math.max(0, -w.lx) * 1.5) * alive;
+  const sq = 1 + w.sq;
+  u.body.scale.y *= sq;
+  u.body.scale.x = u.body.scale.z = 1 / Math.sqrt(sq);
 
   // Blink: the eyes squash shut for a moment every few seconds.
   if (now > u.blinkAt + 130) u.blinkAt = now + 2200 + Math.random() * 2600;
@@ -1151,6 +1575,7 @@ function onState(msg) {
       new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.85 }));
     scene.add(line);
     tracers.push({ obj: line, until: performance.now() + 110 });
+    shotFX(from, to);
     soundAt(sh.x, sh.y, SHOT_SOUND[sh.w] ?? SHOT_SOUND.Pistol);
   }
   if (msg.echo) pingMs = pingMs ? lerp(pingMs, performance.now() - msg.echo, 0.1) : performance.now() - msg.echo;
@@ -1361,6 +1786,9 @@ function onLocalShot() {
   const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.8 }));
   scene.add(line);
   tracers.push({ obj: line, until: performance.now() + 90 });
+  const back = muzzle.clone().sub(end).normalize();
+  emit(SPARKS, end, 10, 0xffa040, 140, 0.28, 400, back, 0.9);
+  emit(DUST, end, 4, 0xcfc6b4, 18, 0.5, -6, back, 1);
 }
 
 // ---------- Scene sync ----------
@@ -1379,7 +1807,18 @@ function syncPlayers(t, dt, now) {
     animateAvatar(mesh, p, speed, dt, now, mate);
   }
   for (const [pid, mesh] of playerMeshes) {
-    if (!seen.has(pid)) { disposeAvatar(mesh); playerMeshes.delete(pid); }
+    if (seen.has(pid)) continue;
+    playerMeshes.delete(pid);
+    // Eliminated (named in an elimination event) rather than just out of view: ragdoll it.
+    const name = mesh.userData.name;
+    const ev = (curr.events ?? []).find(e => e.startsWith(name + ' eliminated by '));
+    if (ev && !REPLAY && camera.position.distanceTo(mesh.position) < 900) {
+      const by = ev.slice(name.length + 15).split(/ \(| with /)[0];
+      const killer = [...playerMeshes.values()].find(m => m.userData.name === by);
+      spawnRagdoll(mesh, killer ? killer.position : null);
+    } else {
+      disposeAvatar(mesh);
+    }
   }
 }
 
@@ -2585,6 +3024,9 @@ function frame(now) {
 // renderFrame draws one frame. now is the animation clock in milliseconds and dt the seconds since
 // the last frame; gameMs is how far a replay moves forward (unused in a live match).
 function renderFrame(now, dt, gameMs) {
+  stepRagdolls(now, dt);
+  stepPool(SPARKS, Math.min(dt, 0.05));
+  stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {
     if (now > tracers[i].until) {
       scene.remove(tracers[i].obj);
@@ -2618,6 +3060,9 @@ function renderFrame(now, dt, gameMs) {
     updateViewmodel(now);
   }
 
+  WIND.value = now / 1000;
+  zoneMesh.material.uniforms.uTime.value = now / 1000;
+  waterNormals.offset.set((now / 1000) * 0.012, (now / 1000) * 0.007);
   if (!renderOn) return; // a test has switched drawing off to keep timers accurate
   if (composer && fxOn) composer.render(); else renderer.render(scene, camera);
   drawOverlay(now);
@@ -2723,6 +3168,7 @@ function replayShots(upTo, now) {
         new THREE.LineBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.9 }));
       scene.add(line);
       tracers.push({ obj: line, until: now + 110 });
+      shotFX(from, to);
       if (!CAPTURE && camera.position.distanceTo(from) < 700) (SHOT_SOUND[p.weapon] ?? SHOT_SOUND.Pistol)();
     }
     direct(f);
@@ -2814,6 +3260,10 @@ if (new URLSearchParams(location.search).has('debug')) {
     draw: on => { renderOn = on; },
     shown: () => ({ x: shown.x, y: shown.y, predicting, pending: pendingMoves.length, ping: pingMs }),
     look: (a, p = 0) => { yaw = a; pitch = p; },
+    wobble: () => { let m = 0; for (const mesh of playerMeshes.values()) { const w = mesh.userData.wob; if (w) m = Math.max(m, Math.abs(w.lx), Math.abs(w.lz), Math.abs(w.sq)); } return m; },
+    ragdolls: () => ragdolls.length,
+    ragdollHeights: () => ragdolls.flatMap(r => r.parts.map(pt => Math.round(pt.b.position.y))),
+    particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,
     ammo: () => curr.ammo,
     hold: (k, on) => { if (on) keys.add(k); else keys.delete(k); },

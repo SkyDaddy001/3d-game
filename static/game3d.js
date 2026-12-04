@@ -7,6 +7,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import * as CANNON from 'cannon-es';
 
 // World units match the server: x and y span 0..2000 on the ground plane.
 // Three.js uses Y as up, so server (x, y) maps to scene (x, height, z = y).
@@ -915,6 +916,97 @@ function addHat(head, kind, mesh) {
   }
 }
 
+// ---------- Ragdolls: cosmetic physics when a player is eliminated ----------
+// The avatar's own body, head, arms and legs become rigid bodies joined at the neck, shoulders
+// and hips, launched away from whoever got the elimination. Only this browser sees them, so
+// they never affect the match.
+const physWorld = new CANNON.World({ gravity: new CANNON.Vec3(0, -420, 0) });
+physWorld.broadphase = new CANNON.SAPBroadphase(physWorld);
+physWorld.allowSleep = true;
+physWorld.addBody(new CANNON.Body({ mass: 0, shape: new CANNON.Plane(),
+  quaternion: new CANNON.Quaternion().setFromEuler(-Math.PI / 2, 0, 0) }));
+const staticRects = new Set(); // obstacles already added to the physics world
+function addStaticsNear(x, z, radius) {
+  for (const r of curr?.obstacles ?? []) {
+    const key = `${r.x},${r.y},${r.w},${r.h}`;
+    if (staticRects.has(key)) continue;
+    const cx = r.x + r.w / 2, cz = r.y + r.h / 2;
+    if (Math.hypot(cx - x, cz - z) > radius + Math.max(r.w, r.h)) continue;
+    staticRects.add(key);
+    const tall = r.k === 'tree' ? 60 : r.k === 'crate' ? r.w : r.k === 'container' ? 26 : 80;
+    const b = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(r.w / 2, tall / 2, r.h / 2)) });
+    b.position.set(cx, tall / 2, cz);
+    physWorld.addBody(b);
+  }
+}
+const ragdolls = [];
+const RAGDOLL_LIFE = 5000;
+function spawnRagdoll(root, from) {
+  const u = root.userData;
+  root.updateMatrixWorld(true);
+  addStaticsNear(root.position.x, root.position.z, 200);
+  // [part, half extents of its box, mass]; the body group carries the torso, belt and backpack.
+  const spec = [[u.body, [6.5, 7, 4.5], 4], [u.head, [6, 6, 6], 1.5], [u.armL, [2.2, 5.5, 2.2], 0.6],
+    [u.armR, [2.2, 5.5, 2.2], 0.6], [u.legL, [2.6, 5.5, 2.6], 1], [u.legR, [2.6, 5.5, 2.6], 1]];
+  const box = new THREE.Box3(), v = new THREE.Vector3(), q = new THREE.Quaternion();
+  const away = new THREE.Vector3(root.position.x - (from?.x ?? root.position.x - Math.sin(u.facing)), 0,
+    root.position.z - (from?.z ?? root.position.z - Math.cos(u.facing))).normalize();
+  const parts = [];
+  // Detach the limbs first, so the torso's bounding box is the torso alone.
+  for (const [obj] of spec.slice(1)) scene.attach(obj);
+  for (const [obj, half, mass] of spec) {
+    if (obj === u.body) scene.attach(obj);
+    obj.updateMatrixWorld(true);
+    box.setFromObject(obj).getCenter(v);
+    obj.getWorldQuaternion(q);
+    const b = new CANNON.Body({ mass, shape: new CANNON.Box(new CANNON.Vec3(...half)), linearDamping: 0.05, angularDamping: 0.2 });
+    b.position.set(v.x, v.y, v.z);
+    b.quaternion.set(q.x, q.y, q.z, q.w);
+    const kick = 140 + Math.random() * 60;
+    b.velocity.set(away.x * kick + (Math.random() - 0.5) * 40, 120 + Math.random() * 60, away.z * kick + (Math.random() - 0.5) * 40);
+    b.angularVelocity.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
+    physWorld.addBody(b);
+    // Where the part's own origin sits in the body's frame, so it can follow the body.
+    const offset = b.pointToLocalFrame(new CANNON.Vec3(obj.position.x, obj.position.y, obj.position.z));
+    parts.push({ obj, b, offset });
+  }
+  const torso = parts[0].b;
+  const joint = (i, obj) => {
+    const w = obj.position; // the limb's pivot: neck, shoulder or hip
+    const p = new CANNON.Vec3(w.x, w.y, w.z);
+    physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(p), parts[i].b, parts[i].b.pointToLocalFrame(p)));
+  };
+  // The head pivots at the neck, a little below its centre.
+  const neck = new THREE.Vector3(); parts[1].obj.getWorldPosition(neck); neck.y -= 5;
+  const np = new CANNON.Vec3(neck.x, neck.y, neck.z);
+  physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(np), parts[1].b, parts[1].b.pointToLocalFrame(np)));
+  for (let i = 2; i < parts.length; i++) joint(i, parts[i].obj);
+  u.tag.visible = false;
+  ragdolls.push({ root, parts, until: performance.now() + RAGDOLL_LIFE });
+}
+function stepRagdolls(now, dt) {
+  if (!ragdolls.length) return;
+  physWorld.step(1 / 60, Math.min(dt, 0.05), 3);
+  for (let i = ragdolls.length - 1; i >= 0; i--) {
+    const r = ragdolls[i];
+    const sink = Math.max(0, (now - (r.until - 800)) / 800) * 20; // sink into the ground at the end
+    for (const { obj, b, offset } of r.parts) {
+      const p = b.pointToWorldFrame(offset);
+      obj.position.set(p.x, p.y - sink, p.z);
+      obj.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+    }
+    if (now > r.until) {
+      for (const { obj, b } of r.parts) {
+        scene.remove(obj);
+        for (const c of physWorld.constraints.filter(c => c.bodyA === b || c.bodyB === b)) physWorld.removeConstraint(c);
+        physWorld.removeBody(b);
+      }
+      disposeAvatar(r.root);
+      ragdolls.splice(i, 1);
+    }
+  }
+}
+
 function disposeAvatar(root) {
   scene.remove(root);
   root.userData.shirt.dispose();
@@ -1715,7 +1807,18 @@ function syncPlayers(t, dt, now) {
     animateAvatar(mesh, p, speed, dt, now, mate);
   }
   for (const [pid, mesh] of playerMeshes) {
-    if (!seen.has(pid)) { disposeAvatar(mesh); playerMeshes.delete(pid); }
+    if (seen.has(pid)) continue;
+    playerMeshes.delete(pid);
+    // Eliminated (named in an elimination event) rather than just out of view: ragdoll it.
+    const name = mesh.userData.name;
+    const ev = (curr.events ?? []).find(e => e.startsWith(name + ' eliminated by '));
+    if (ev && !REPLAY && camera.position.distanceTo(mesh.position) < 900) {
+      const by = ev.slice(name.length + 15).split(/ \(| with /)[0];
+      const killer = [...playerMeshes.values()].find(m => m.userData.name === by);
+      spawnRagdoll(mesh, killer ? killer.position : null);
+    } else {
+      disposeAvatar(mesh);
+    }
   }
 }
 
@@ -2921,6 +3024,7 @@ function frame(now) {
 // renderFrame draws one frame. now is the animation clock in milliseconds and dt the seconds since
 // the last frame; gameMs is how far a replay moves forward (unused in a live match).
 function renderFrame(now, dt, gameMs) {
+  stepRagdolls(now, dt);
   stepPool(SPARKS, Math.min(dt, 0.05));
   stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -3157,6 +3261,8 @@ if (new URLSearchParams(location.search).has('debug')) {
     shown: () => ({ x: shown.x, y: shown.y, predicting, pending: pendingMoves.length, ping: pingMs }),
     look: (a, p = 0) => { yaw = a; pitch = p; },
     wobble: () => { let m = 0; for (const mesh of playerMeshes.values()) { const w = mesh.userData.wob; if (w) m = Math.max(m, Math.abs(w.lx), Math.abs(w.lz), Math.abs(w.sq)); } return m; },
+    ragdolls: () => ragdolls.length,
+    ragdollHeights: () => ragdolls.flatMap(r => r.parts.map(pt => Math.round(pt.b.position.y))),
     particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,
     ammo: () => curr.ammo,

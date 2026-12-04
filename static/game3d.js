@@ -41,7 +41,7 @@ renderer.setPixelRatio(DPR);
 renderer.setSize(innerWidth, innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.2;
+renderer.toneMappingExposure = 1.05;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 document.getElementById('scene-root').appendChild(renderer.domElement);
@@ -50,7 +50,7 @@ const scene = new THREE.Scene();
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
 const HORIZON = new THREE.Color(0xd4ecff);
-scene.fog = new THREE.Fog(HORIZON, 700, 3000);
+scene.fog = new THREE.Fog(HORIZON, 1100, 4200); // far, so the arena reads crisp
 scene.background = HORIZON;
 
 const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.5, 6000);
@@ -58,9 +58,9 @@ scene.add(camera);
 
 // A warm key light with a cool sky fill: the classic animated-film outdoor setup.
 const SUN_DIR = new THREE.Vector3(0.55, 0.72, 0.38).normalize();
-const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x8fbf6a, 1.0);
+const hemi = new THREE.HemisphereLight(0xcfe8ff, 0x8fbf6a, 0.8);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffe4b8, 3.2);
+const sun = new THREE.DirectionalLight(0xffe4b8, 3.4);
 sun.castShadow = true;
 sun.shadow.mapSize.set(LOW ? 1024 : 4096, LOW ? 1024 : 4096);
 Object.assign(sun.shadow.camera, { left: -320, right: 320, top: 320, bottom: -320, near: 10, far: 2000 });
@@ -127,7 +127,7 @@ const clouds = new THREE.Group();
 // Colour grade in linear light before tone mapping: a touch more saturation and contrast,
 // and a soft vignette that draws the eye to the centre.
 const GradeShader = {
-  uniforms: { tDiffuse: { value: null }, saturation: { value: 1.1 }, contrast: { value: 1.06 }, vignette: { value: 0.28 } },
+  uniforms: { tDiffuse: { value: null }, saturation: { value: 1.15 }, contrast: { value: 1.1 }, vignette: { value: 0.18 } },
   vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
   fragmentShader: `
     uniform sampler2D tDiffuse; uniform float saturation, contrast, vignette; varying vec2 vUv;
@@ -171,7 +171,7 @@ if (!LOW) {
     gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     gtao.blendIntensity = 0.7;
     composer.addPass(gtao);
-    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.7, 0.92));
+    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.1, 0.4, 1.0));
     composer.addPass(new ShaderPass(GradeShader));
     composer.addPass(new OutputPass());
   } catch (err) {
@@ -269,15 +269,15 @@ const ground = new THREE.Mesh(
   new THREE.PlaneGeometry(6000, 6000),
   (() => {
     // Large soft patches of lighter and darker meadow, so the field does not look tiled.
-    const m = new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 1.4, roughness: 1, metalness: 0 });
+    const m = new THREE.MeshStandardMaterial({ map: grassTex, bumpMap: grassTex, bumpScale: 0.5, roughness: 1, metalness: 0 });
     m.onBeforeCompile = sh => {
       sh.vertexShader = 'varying vec3 vGroundPos;\n' + sh.vertexShader.replace('#include <worldpos_vertex>',
         '#include <worldpos_vertex>\n vGroundPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       sh.fragmentShader = 'varying vec3 vGroundPos;\n' + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
         vec2 gp = vGroundPos.xz;
         float n = sin(gp.x * 0.004) * sin(gp.y * 0.005) + 0.5 * sin(gp.x * 0.011 + gp.y * 0.007) + 0.25 * sin(gp.y * 0.023 - gp.x * 0.017);
-        n = n * 0.35 + 0.5;
-        diffuseColor.rgb *= mix(vec3(0.82, 0.92, 0.74), vec3(1.1, 1.05, 0.86), clamp(n, 0.0, 1.0));`);
+        n = n * 0.3 + 0.5;
+        diffuseColor.rgb *= mix(vec3(0.64, 0.78, 0.6), vec3(0.78, 0.9, 0.7), clamp(n, 0.0, 1.0));`);
     };
     return m;
   })()
@@ -301,8 +301,8 @@ const zoneMesh = new THREE.Mesh(
       void main() {
         float t = clamp(1.0 - vUv.y, 0.0, 1.0);
         float base = t * t * t; // no pow(): pow(0.0, y) is NaN on some drivers, and bloom smears NaN
-        float bands = smoothstep(0.82, 1.0, fract(vUv.y * 9.0 - uTime * 0.35)) * t;
-        float a = base * 0.45 + bands * 0.2 + 0.03;
+        float bands = 0.15 * smoothstep(0.9, 1.0, fract(vUv.y * 3.0 - uTime * 0.25)) * t * t; // faint, so it never streaks the sky
+        float a = base * 0.4 + bands;
         a = clamp(a, 0.0, 1.0);
         gl_FragColor = vec4(uColor * (1.0 + bands), a * 0.7);
       }`,
@@ -949,6 +949,31 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   u.facing += diff * Math.min(1, dt * 14);
   root.rotation.y = u.facing;
 
+  // Rubber wobble: springs driven by the player's own acceleration and turning. The body leans
+  // against acceleration and overshoots, the head lags behind, and the free arm flops.
+  const sdt = Math.min(dt, 0.05);
+  if (u.wob === undefined) u.wob = { px: root.position.x, pz: root.position.z, vx: 0, vz: 0, lx: 0, lxv: 0, lz: 0, lzv: 0, sq: 0, sqv: 0, z: p.z ?? 0, hp: p.hp, turn: 0 };
+  const w = u.wob;
+  if (sdt > 0) {
+    const vx = (root.position.x - w.px) / sdt, vz = (root.position.z - w.pz) / sdt;
+    const ax = clamp((vx - w.vx) / sdt, -3000, 3000), az = clamp((vz - w.vz) / sdt, -3000, 3000);
+    w.px = root.position.x; w.pz = root.position.z; w.vx = vx; w.vz = vz;
+    const fx = Math.sin(u.facing), fz = Math.cos(u.facing);
+    const fwdAcc = ax * fx + az * fz, sideAcc = ax * fz - az * fx;
+    w.turn = lerp(w.turn, diff / sdt, 0.2);
+    const spring = (x, v, target, k, c) => { v += ((target - x) * k - v * c) * sdt; return [x + v * sdt, v]; };
+    [w.lx, w.lxv] = spring(w.lx, w.lxv, clamp(-fwdAcc * 0.0004, -0.35, 0.35), 140, 7);
+    [w.lz, w.lzv] = spring(w.lz, w.lzv, clamp(sideAcc * 0.0004 - w.turn * 0.03, -0.35, 0.35), 140, 7);
+    // Squash and stretch: stretch on take-off, squash on landing and when hit.
+    const z = p.z ?? 0;
+    if (w.z < 1 && z >= 1) w.sqv += 4;
+    if (w.z > 3 && z < 1) w.sqv -= 7;
+    if (p.hp < w.hp - 0.5) { w.sqv -= 5; w.lxv -= 6; }
+    w.z = z; w.hp = p.hp;
+    [w.sq, w.sqv] = spring(w.sq, w.sqv, 0, 220, 9);
+    w.sq = clamp(w.sq, -0.35, 0.35);
+  }
+
   const run = clamp(speed / 180, 0, 1);
   // Footsteps you can hear and place: one every 48 units walked. Crouching is silent.
   u.stepDist = (u.stepDist ?? 0) + speed * dt;
@@ -977,6 +1002,17 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   // Swimmers sit low in the water: only the head and shoulders show.
   u.sink = lerp(u.sink ?? 0, p.swim ? 1 : 0, Math.min(1, dt * 10));
   u.body.position.y -= 22 * u.sink;
+
+  // Apply the wobble on top of the walk cycle (not while downed: then the ragdoll pose wins).
+  const alive = 1 - u.down;
+  u.body.rotation.x += w.lx * alive;
+  u.body.rotation.z = w.lz * alive;
+  u.head.rotation.x = -w.lx * 1.1 * alive;
+  u.head.rotation.z += -w.lz * 1.4 * alive;
+  u.armL.rotation.z = (w.lz * 2.2 + Math.max(0, -w.lx) * 1.5) * alive;
+  const sq = 1 + w.sq;
+  u.body.scale.y *= sq;
+  u.body.scale.x = u.body.scale.z = 1 / Math.sqrt(sq);
 
   // Blink: the eyes squash shut for a moment every few seconds.
   if (now > u.blinkAt + 130) u.blinkAt = now + 2200 + Math.random() * 2600;
@@ -3120,6 +3156,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     draw: on => { renderOn = on; },
     shown: () => ({ x: shown.x, y: shown.y, predicting, pending: pendingMoves.length, ping: pingMs }),
     look: (a, p = 0) => { yaw = a; pitch = p; },
+    wobble: () => { let m = 0; for (const mesh of playerMeshes.values()) { const w = mesh.userData.wob; if (w) m = Math.max(m, Math.abs(w.lx), Math.abs(w.lz), Math.abs(w.sq)); } return m; },
     particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,
     ammo: () => curr.ammo,

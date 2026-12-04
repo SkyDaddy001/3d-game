@@ -136,6 +136,9 @@ func (m *Match) explode(g *Grenade) {
 			continue
 		}
 		m.hurt(q, g.owner, blastDamage*(1-dist/blastRadius), false)
+		if q.Alive && !q.downed {
+			q.knock(q.X-g.X, q.Y-g.Y, knockBlast*(1-dist/blastRadius))
+		}
 		if q != g.owner {
 			g.owner.hitSeq++
 			g.owner.hitKind = "body"

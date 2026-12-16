@@ -154,7 +154,7 @@ func (m *Match) thinkBots(dt float64) {
 				mx, my = mx-math.Cos(aim), my-math.Sin(aim)
 			}
 			// In capture and plant-and-defuse, bots throw a grenade at enemies at mid range.
-			if (m.bomb != nil || m.Mode == "capture") && p.grenades > 0 && p.throwCool <= 0 &&
+			if (m.bomb != nil || m.duck != nil || m.Mode == "capture") && p.grenades > 0 && p.throwCool <= 0 &&
 				best > 250 && best < 450 && m.random().Float64() < 0.02 {
 				p.wantThrow = true
 			}
@@ -172,7 +172,7 @@ func (m *Match) thinkBots(dt float64) {
 			}
 			// In an objective mode, keep moving toward the objective while fighting, so a bot
 			// that spots an enemy still gets to its zone or site.
-			if gx, gy, ok := m.objectiveGoal(p); ok && (m.bomb != nil || m.Mode == "capture") {
+			if gx, gy, ok := m.objectiveGoal(p); ok && (m.bomb != nil || m.duck != nil || m.Mode == "capture") {
 				if dist := math.Hypot(gx-p.X, gy-p.Y); dist > 8 {
 					// Defenders push harder toward their site than planters do.
 					pull := 0.8
@@ -340,6 +340,30 @@ func (m *Match) random() *rand.Rand {
 func (m *Match) objectiveGoal(p *Player) (x, y float64, ok bool) {
 	if p.Team == 0 {
 		return 0, 0, false
+	}
+	if d := m.duck; d != nil {
+		if d.carrier != p {
+			return d.X, d.Y, true // grab the duck, or chase whoever has it
+		}
+		// Holding it: run from the nearest enemy, staying inside the ring.
+		var near *Player
+		nearD := math.Inf(1)
+		for _, q := range m.players {
+			if q != p && q.Alive {
+				if dd := math.Hypot(q.X-p.X, q.Y-p.Y); dd < nearD {
+					near, nearD = q, dd
+				}
+			}
+		}
+		gx, gy := m.zoneX, m.zoneY
+		if near != nil {
+			gx, gy = p.X+(p.X-near.X), p.Y+(p.Y-near.Y)
+		}
+		if dx, dy := gx-m.zoneX, gy-m.zoneY; math.Hypot(dx, dy) > m.zoneR*0.7 {
+			l := math.Hypot(dx, dy)
+			gx, gy = m.zoneX+dx/l*m.zoneR*0.7, m.zoneY+dy/l*m.zoneR*0.7
+		}
+		return gx, gy, true
 	}
 	if m.Mode == "capture" && m.zones != nil {
 		best, bestD := -1, math.Inf(1)

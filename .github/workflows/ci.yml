@@ -24,6 +24,8 @@ jobs:
         run: |
           cp static/game3d.js /tmp/game3d.mjs
           node --check /tmp/game3d.mjs
+      - name: Client physics tests
+        run: node clienttest/ragdoll.test.mjs
 
   notify:
     name: Telegram notification

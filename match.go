@@ -94,6 +94,8 @@ var weapons = []Weapon{
 }
 
 type Player struct {
+	respawn     float64 // Rubber Rumble: seconds until this player is back
+	duckScore   float64 // Rubber Rumble: points from holding the duck
 	kbX, kbY    float64 // knockback velocity, units per second
 	ID          int
 	Name        string
@@ -277,6 +279,7 @@ type Snapshot struct {
 	Ranked    bool         `json:"ranked"`
 	Round     *RoundView   `json:"round,omitempty"`    // set in rounds mode
 	Capture   *CaptureView `json:"capture,omitempty"`  // set in capture mode
+	Rumble    *RumbleView  `json:"rumble,omitempty"`   // set in Rubber Rumble
 	Bomb      *BombView    `json:"bomb,omitempty"`     // set in plant-and-defuse rounds
 	Grenades  []*Grenade   `json:"grenades,omitempty"` // grenades in the air near the player
 	World     *WorldView   `json:"world,omitempty"`    // lakes and bushes; sent once
@@ -291,6 +294,9 @@ type Match struct {
 	captureScores [2]int        // points per team
 	captureWinner int           // 1 or 2 once a team reaches the score limit
 	bomb          *bombState    // plant and defuse rounds; nil in other rounds
+	duck          *duckState    // Rubber Rumble; nil in other modes
+	AutoStart     float64       // if set, start this many seconds after the first player arrives
+	rumbleLeft    float64       // seconds left in a Rubber Rumble match
 	rng           *rand.Rand    // the match's own random source: bots and the map use it, so tests can fix it
 	mu            sync.Mutex
 	ID            string
@@ -452,6 +458,10 @@ func (m *Match) countAlive() int {
 // eliminate removes a player from the match, records their placement, and logs the kill.
 // killer is nil for zone deaths; a player kill reveals the killer to everyone.
 func (m *Match) eliminate(p *Player, by string, killer *Player, headshot bool) {
+	if m.duck != nil {
+		m.eliminateRumble(p, by, killer, headshot)
+		return
+	}
 	p.HP = 0
 	p.Alive = false
 	p.downed = false
@@ -476,10 +486,14 @@ func (m *Match) eliminate(p *Player, by string, killer *Player, headshot bool) {
 func (m *Match) Join(name string) (*Player, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.started || m.over || len(m.players) >= m.capacity() {
+	dropIn := m.started && m.duck != nil // Rubber Rumble takes players mid-match
+	if (m.started && !dropIn) || m.over || len(m.players) >= m.capacity() {
 		return nil, false
 	}
 	x, y := m.spawnPoint()
+	if dropIn {
+		x, y = m.rumbleSpawn()
+	}
 	id := m.newID()
 	p := &Player{
 		ID: id, Name: name, HP: 100, Alive: true,
@@ -489,6 +503,9 @@ func (m *Match) Join(name string) (*Player, bool) {
 	}
 	if m.clanTag != nil {
 		p.clan = m.clanTag(name)
+	}
+	if dropIn {
+		p.Team = id + 1000 // everyone for themselves
 	}
 	m.players[id] = p
 	return p, true
@@ -504,7 +521,7 @@ func (m *Match) assignTeams() {
 	sort.Ints(ids)
 	duos := len(ids) >= minDuos
 	switch m.Mode {
-	case "solo":
+	case "solo", "rumble":
 		duos = false
 	case "duo":
 		duos = len(ids) >= 3 // two players in one team would end the match at once
@@ -580,6 +597,11 @@ func (m *Match) Input(p *Player, c Controls) {
 func (m *Match) Start() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.startLocked()
+}
+
+// startLocked starts the match; m.mu must be held.
+func (m *Match) startLocked() bool {
 	if m.started || len(m.players) == 0 {
 		return false
 	}
@@ -609,6 +631,9 @@ func (m *Match) Start() bool {
 		}
 		m.assignTeams()
 		m.groupTeams()
+		if m.Mode == "rumble" {
+			m.startRumble()
+		}
 	}
 	m.started = true
 	return true
@@ -693,6 +718,10 @@ func (m *Match) tick(dt float64) bool {
 	defer m.mu.Unlock()
 	if m.started && !m.over {
 		m.step(dt)
+	} else if !m.started && m.AutoStart > 0 && len(m.players) > 0 {
+		if m.AutoStart -= dt; m.AutoStart <= 0 {
+			m.startLocked()
+		}
 	}
 	m.trackIdle()
 	if m.closed {
@@ -849,9 +878,12 @@ func (m *Match) step(dt float64) {
 	}
 	m.pings = live
 
-	if m.round != nil {
+	switch {
+	case m.round != nil:
 		m.checkRound()
-	} else {
+	case m.duck != nil:
+		m.stepRumble(dt)
+	default:
 		m.checkWinner()
 	}
 }
@@ -1344,6 +1376,7 @@ func (m *Match) broadcast() {
 		}
 		snap.Capture = m.captureView()
 		snap.Bomb = m.bombView()
+		snap.Rumble = m.rumbleView(me)
 		for _, g := range m.grenades {
 			if near(me, g.X, g.Y) {
 				snap.Grenades = append(snap.Grenades, g)
@@ -1428,4 +1461,11 @@ func (p *Player) knock(dx, dy, speed float64) {
 	if v := math.Hypot(p.kbX, p.kbY); v > knockMax {
 		p.kbX, p.kbY = p.kbX/v*knockMax, p.kbY/v*knockMax
 	}
+}
+
+// Over reports whether the match has ended.
+func (m *Match) Over() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.over
 }

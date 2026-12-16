@@ -7,7 +7,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import * as CANNON from 'cannon-es';
+import { createRagdoll, stepRagdoll, frameOf, PART_FRAMES } from '/static/ragdoll.js';
 
 // World units match the server: x and y span 0..2000 on the ground plane.
 // Three.js uses Y as up, so server (x, y) maps to scene (x, height, z = y).
@@ -917,90 +917,66 @@ function addHat(head, kind, mesh) {
 }
 
 // ---------- Ragdolls: cosmetic physics when a player is eliminated ----------
-// The avatar's own body, head, arms and legs become rigid bodies joined at the neck, shoulders
-// and hips, launched away from whoever got the elimination. Only this browser sees them, so
-// they never affect the match.
-const physWorld = new CANNON.World({ gravity: new CANNON.Vec3(0, -420, 0) });
-physWorld.broadphase = new CANNON.SAPBroadphase(physWorld);
-physWorld.allowSleep = true;
-physWorld.addBody(new CANNON.Body({ mass: 0, shape: new CANNON.Plane(),
-  quaternion: new CANNON.Quaternion().setFromEuler(-Math.PI / 2, 0, 0) }));
-const staticRects = new Set(); // obstacles already added to the physics world
-function addStaticsNear(x, z, radius) {
+// Our own Verlet physics (static/ragdoll.js): the avatar's real body, head, arms and legs each
+// follow a frame built from the ragdoll's points, launched away from whoever got the
+// elimination. Only this browser simulates them, so they never affect the match.
+const ragBoxes = []; // obstacles near recent ragdolls, as boxes the points cannot enter
+const ragBoxKeys = new Set();
+function addBoxesNear(x, z, radius) {
   for (const r of curr?.obstacles ?? []) {
     const key = `${r.x},${r.y},${r.w},${r.h}`;
-    if (staticRects.has(key)) continue;
-    const cx = r.x + r.w / 2, cz = r.y + r.h / 2;
-    if (Math.hypot(cx - x, cz - z) > radius + Math.max(r.w, r.h)) continue;
-    staticRects.add(key);
-    const tall = r.k === 'tree' ? 60 : r.k === 'crate' ? r.w : r.k === 'container' ? 26 : 80;
-    const b = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(r.w / 2, tall / 2, r.h / 2)) });
-    b.position.set(cx, tall / 2, cz);
-    physWorld.addBody(b);
+    if (ragBoxKeys.has(key)) continue;
+    if (Math.hypot(r.x + r.w / 2 - x, r.y + r.h / 2 - z) > radius + Math.max(r.w, r.h)) continue;
+    ragBoxKeys.add(key);
+    const top = r.k === 'tree' ? 60 : r.k === 'crate' ? r.w : r.k === 'container' ? 26 : 80;
+    ragBoxes.push({ minX: r.x, maxX: r.x + r.w, minZ: r.y, maxZ: r.y + r.h, top });
   }
 }
 const ragdolls = [];
 const RAGDOLL_LIFE = 5000;
+// Where each ragdoll point sits on an avatar, in the avatar's own space.
+const RAG_LOCAL = { pelvis: [0, 10, 0], chest: [0, 22, 0], head: [0, 32, 0], shL: [-8.2, 21, 0], shR: [8.2, 21, 0],
+  handL: [-8.2, 10, 0], handR: [8.2, 10, 0], hipL: [-3.1, 10, 0], hipR: [3.1, 10, 0], footL: [-3.1, 1.5, 0], footR: [3.1, 1.5, 0] };
+const _fm = new THREE.Matrix4(), _fx = new THREE.Vector3(), _fy = new THREE.Vector3(), _fz = new THREE.Vector3();
+function frameMatrix(rd, part, out) {
+  const f = frameOf(rd, part);
+  _fx.fromArray(f.x); _fy.fromArray(f.y); _fz.fromArray(f.z);
+  return out.makeBasis(_fx, _fy, _fz).setPosition(f.o[0], f.o[1], f.o[2]);
+}
 function spawnRagdoll(root, from) {
   const u = root.userData;
   root.updateMatrixWorld(true);
-  addStaticsNear(root.position.x, root.position.z, 200);
-  // [part, half extents of its box, mass]; the body group carries the torso, belt and backpack.
-  const spec = [[u.body, [6.5, 7, 4.5], 4], [u.head, [6, 6, 6], 1.5], [u.armL, [2.2, 5.5, 2.2], 0.6],
-    [u.armR, [2.2, 5.5, 2.2], 0.6], [u.legL, [2.6, 5.5, 2.6], 1], [u.legR, [2.6, 5.5, 2.6], 1]];
-  const box = new THREE.Box3(), v = new THREE.Vector3(), q = new THREE.Quaternion();
+  addBoxesNear(root.position.x, root.position.z, 220);
+  const points = {}, v = new THREE.Vector3();
+  for (const [n, l] of Object.entries(RAG_LOCAL)) points[n] = root.localToWorld(v.set(...l)).toArray();
   const away = new THREE.Vector3(root.position.x - (from?.x ?? root.position.x - Math.sin(u.facing)), 0,
     root.position.z - (from?.z ?? root.position.z - Math.cos(u.facing))).normalize();
+  const kick = 150 + Math.random() * 60;
+  const rd = createRagdoll(points, [away.x * kick, 130 + Math.random() * 50, away.z * kick]);
+  // Each part keeps its pose relative to its frame: offset = inverse(frame) * part's world matrix.
   const parts = [];
-  // Detach the limbs first, so the torso's bounding box is the torso alone.
-  for (const [obj] of spec.slice(1)) scene.attach(obj);
-  for (const [obj, half, mass] of spec) {
-    if (obj === u.body) scene.attach(obj);
+  for (const name of Object.keys(PART_FRAMES)) {
+    const obj = u[name];
+    scene.attach(obj);
     obj.updateMatrixWorld(true);
-    box.setFromObject(obj).getCenter(v);
-    obj.getWorldQuaternion(q);
-    const b = new CANNON.Body({ mass, shape: new CANNON.Box(new CANNON.Vec3(...half)), linearDamping: 0.05, angularDamping: 0.2 });
-    b.position.set(v.x, v.y, v.z);
-    b.quaternion.set(q.x, q.y, q.z, q.w);
-    const kick = 140 + Math.random() * 60;
-    b.velocity.set(away.x * kick + (Math.random() - 0.5) * 40, 120 + Math.random() * 60, away.z * kick + (Math.random() - 0.5) * 40);
-    b.angularVelocity.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
-    physWorld.addBody(b);
-    // Where the part's own origin sits in the body's frame, so it can follow the body.
-    const offset = b.pointToLocalFrame(new CANNON.Vec3(obj.position.x, obj.position.y, obj.position.z));
-    parts.push({ obj, b, offset });
+    const offset = frameMatrix(rd, name, new THREE.Matrix4()).invert().multiply(obj.matrixWorld);
+    parts.push({ name, obj, offset });
   }
-  const torso = parts[0].b;
-  const joint = (i, obj) => {
-    const w = obj.position; // the limb's pivot: neck, shoulder or hip
-    const p = new CANNON.Vec3(w.x, w.y, w.z);
-    physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(p), parts[i].b, parts[i].b.pointToLocalFrame(p)));
-  };
-  // The head pivots at the neck, a little below its centre.
-  const neck = new THREE.Vector3(); parts[1].obj.getWorldPosition(neck); neck.y -= 5;
-  const np = new CANNON.Vec3(neck.x, neck.y, neck.z);
-  physWorld.addConstraint(new CANNON.PointToPointConstraint(torso, torso.pointToLocalFrame(np), parts[1].b, parts[1].b.pointToLocalFrame(np)));
-  for (let i = 2; i < parts.length; i++) joint(i, parts[i].obj);
   u.tag.visible = false;
-  ragdolls.push({ root, parts, until: performance.now() + RAGDOLL_LIFE });
+  ragdolls.push({ root, rd, parts, until: performance.now() + RAGDOLL_LIFE });
 }
 function stepRagdolls(now, dt) {
-  if (!ragdolls.length) return;
-  physWorld.step(1 / 60, Math.min(dt, 0.05), 3);
   for (let i = ragdolls.length - 1; i >= 0; i--) {
     const r = ragdolls[i];
+    stepRagdoll(r.rd, Math.min(dt, 0.05), ragBoxes);
     const sink = Math.max(0, (now - (r.until - 800)) / 800) * 20; // sink into the ground at the end
-    for (const { obj, b, offset } of r.parts) {
-      const p = b.pointToWorldFrame(offset);
-      obj.position.set(p.x, p.y - sink, p.z);
-      obj.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+    for (const { name, obj, offset } of r.parts) {
+      frameMatrix(r.rd, name, _fm).multiply(offset);
+      _fm.decompose(obj.position, obj.quaternion, obj.scale);
+      obj.position.y -= sink;
     }
     if (now > r.until) {
-      for (const { obj, b } of r.parts) {
-        scene.remove(obj);
-        for (const c of physWorld.constraints.filter(c => c.bodyA === b || c.bodyB === b)) physWorld.removeConstraint(c);
-        physWorld.removeBody(b);
-      }
+      for (const { obj } of r.parts) scene.remove(obj);
       disposeAvatar(r.root);
       ragdolls.splice(i, 1);
     }
@@ -1566,6 +1542,7 @@ function onState(msg) {
   if (msg.chat?.length) hearChat(msg.chat);
   updateCaptureMarkers(msg.capture);
   updateBombMarkers(msg.bomb);
+  updateDuck(msg.rumble);
   // Other players' shots: a tracer, and the weapon's sound from where it was fired.
   for (const sh of msg.shots ?? []) {
     if (window.__arena) window.__shotsHeard = (window.__shotsHeard || 0) + 1;
@@ -1619,13 +1596,14 @@ function onState(msg) {
 
   startBtn.hidden = msg.started;
   // Once you are out, or the match is over, the next match is one tap away.
-  const out = msg.over || (msg.started && !msg.me.alive && !msg.round);
+  const out = msg.over || (msg.started && !msg.me.alive && !msg.round && !msg.rumble);
   backLink.hidden = !out;
   againBtn.hidden = !out;
   // Rounds rooms let you pick a side while waiting; "Play again" returns to the same kind of match.
   const picking = !msg.started && msg.lobby && msg.lobby.mode === 'rounds';
   sideAlpha.hidden = sideBravo.hidden = !picking;
   if (msg.round || picking) againBtn.setAttribute('hx-vals', '{"mode":"rounds"}');
+  if (msg.rumble) againBtn.setAttribute('hx-vals', '{"mode":"rumble"}');
   if (picking) {
     const l = msg.lobby;
     hud.textContent = `Rounds · ${msg.alive} here · you: ${['no side', 'Alpha', 'Bravo'][l.side]} · Alpha ${l.alpha} · Bravo ${l.bravo}`;
@@ -1639,9 +1617,11 @@ function onState(msg) {
       + (msg.bomb ? ` · ${bombText(msg.bomb)}` : '');
   }
   else if (msg.capture) hud.textContent = captureText(msg.capture);
+  else if (msg.rumble) hud.textContent = rumbleText(msg);
   else if (msg.me.alive) hud.textContent = `Alive: ${msg.alive} · HP ${Math.round(msg.me.hp)}`;
   else hud.textContent = `Eliminated · placed #${msg.me.place}`;
   renderObjectives(msg.capture);
+  if (msg.rumble) renderRumbleBoard(msg.rumble, msg.me.id);
 }
 // ?lag=150 delays everything sent and received by that many milliseconds, to try the game as it
 // would feel on a slow connection.
@@ -2747,6 +2727,91 @@ function siteTagText(b, i) {
   if (b.plantSite === i + 1) return `${site.name} PLANTING ${Math.round(100 * b.planting / BOMB_PLANT_TIME)}%`;
   return site.name;
 }
+// ---------- Rubber Rumble: the golden duck ----------
+function rumbleText(msg) {
+  const r = msg.rumble, secs = Math.ceil(r.left);
+  const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+  const who = r.carrier === msg.me.id ? 'YOU HAVE THE DUCK!' : r.carrier ? 'Duck taken: knock it loose' : 'Duck loose: grab it';
+  return `Rubber Rumble · ${clock} · you ${r.me}/${r.goal} · ${who}`;
+}
+function renderRumbleBoard(r, myId) {
+  const panel = document.getElementById('objectives');
+  if (!panel) return;
+  panel.hidden = false;
+  const rows = r.top.map((t, i) => {
+    const el = document.createElement('div');
+    el.className = 'row' + (i === 0 ? ' score' : '');
+    const a = document.createElement('span'), b = document.createElement('span');
+    a.textContent = `${t.id === r.carrier ? '🦆 ' : ''}${i + 1}. ${t.id === myId ? 'You' : t.name}`;
+    b.textContent = `${t.score}`;
+    el.append(a, b);
+    return el;
+  });
+  panel.replaceChildren(...rows);
+}
+// The duck: a chunky golden rubber duck with a light beam above it, so it can be found from anywhere.
+const duck = (() => {
+  const g = new THREE.Group();
+  const gold = addRim(new THREE.MeshStandardMaterial({ color: 0xffd23a, roughness: 0.35, metalness: 0.15, emissive: 0x3a2a00 }), 0.6);
+  const beakMat = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.45 });
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x15151a, roughness: 0.3 });
+  const body = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), gold);
+  body.scale.set(10, 8, 12);
+  body.position.y = 8;
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(3.5, 7, 12), gold);
+  tail.position.set(0, 13, -11); tail.rotation.x = -0.9;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(6.5, 20, 14), gold);
+  head.position.set(0, 19, 6);
+  const beak = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), beakMat);
+  beak.scale.set(3.6, 1.4, 4.2); beak.position.set(0, 18, 12.5);
+  g.add(body, tail, head, beak);
+  for (const x of [-2.8, 2.8]) {
+    const e = new THREE.Mesh(new THREE.SphereGeometry(1.2, 10, 8), eyeMat);
+    e.position.set(x, 21, 11.2);
+    g.add(e);
+  }
+  for (const m of g.children) m.castShadow = true;
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(4, 10, 400, 16, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0.18, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false }));
+  beam.position.y = 200;
+  g.add(beam);
+  g.userData = { beam, spin: 0, lastX: 0, lastY: 0, carrier: 0 };
+  g.visible = false;
+  scene.add(g);
+  return g;
+})();
+function updateDuck(r) {
+  duck.visible = !!r;
+  if (!r) return;
+  const u = duck.userData;
+  if (r.carrier !== u.carrier) { // a grab or a drop: a quick squash pop
+    u.pop = 1;
+    u.carrier = r.carrier;
+  }
+  u.tx = r.duckX; u.ty = r.duckY;
+}
+function animateDuck(now, dt) {
+  const u = duck.userData;
+  if (curr?.rumble) duck.visible = u.carrier !== curr.me.id; // in first person you are holding it
+  if (!duck.visible) return;
+  const holder = u.carrier ? playerMeshes.get(u.carrier) : null;
+  if (holder) {
+    // Carried overhead, bobbing.
+    duck.position.set(holder.position.x, holder.position.y + 40 + Math.sin(now / 160) * 2, holder.position.z);
+    duck.rotation.y = holder.userData.facing ?? 0;
+  } else if (u.tx !== undefined) {
+    const nx = lerp(duck.position.x, u.tx, 0.35), nz = lerp(duck.position.z, u.ty, 0.35);
+    const moved = Math.hypot(nx - duck.position.x, nz - duck.position.z);
+    u.spin += moved * 0.08 + dt * 0.6;
+    duck.position.set(nx, Math.abs(Math.sin(now / 300)) * 3, nz);
+    duck.rotation.y = u.spin;
+  }
+  u.pop = Math.max(0, (u.pop ?? 0) - dt * 4);
+  const s = 1 + Math.sin(u.pop * Math.PI) * 0.35;
+  duck.scale.set(1 / Math.sqrt(s), s, 1 / Math.sqrt(s));
+  u.beam.visible = !holder || u.carrier !== curr?.me?.id;
+}
+
 function updateBombMarkers(b) {
   for (const r of siteRings.values()) r.visible = !!b;
   for (const t of siteTags.values()) t.sprite.visible = !!b;
@@ -2962,7 +3027,7 @@ function drawOverlay(now) {
     glow(C.bad, 12);
     ctx.fillStyle = C.text;
     ctx.font = font(30, 800);
-    ctx.fillText(curr.round ? 'ELIMINATED // BACK NEXT ROUND' : `ELIMINATED // #${curr.me.place}`, VW / 2, VH / 2);
+    ctx.fillText(curr.rumble ? `BONKED // BACK IN ${Math.ceil(curr.rumble.respawn || 0)}` : curr.round ? 'ELIMINATED // BACK NEXT ROUND' : `ELIMINATED // #${curr.me.place}`, VW / 2, VH / 2);
     noGlow();
   }
   // Rounds mode banners: the buy countdown, and who took the round.
@@ -3025,6 +3090,7 @@ function frame(now) {
 // the last frame; gameMs is how far a replay moves forward (unused in a live match).
 function renderFrame(now, dt, gameMs) {
   stepRagdolls(now, dt);
+  animateDuck(now, dt);
   stepPool(SPARKS, Math.min(dt, 0.05));
   stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -3262,7 +3328,7 @@ if (new URLSearchParams(location.search).has('debug')) {
     look: (a, p = 0) => { yaw = a; pitch = p; },
     wobble: () => { let m = 0; for (const mesh of playerMeshes.values()) { const w = mesh.userData.wob; if (w) m = Math.max(m, Math.abs(w.lx), Math.abs(w.lz), Math.abs(w.sq)); } return m; },
     ragdolls: () => ragdolls.length,
-    ragdollHeights: () => ragdolls.flatMap(r => r.parts.map(pt => Math.round(pt.b.position.y))),
+    ragdollHeights: () => ragdolls.flatMap(r => Object.values(r.rd.p).map(p => Math.round(p[1]))),
     particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,
     ammo: () => curr.ammo,

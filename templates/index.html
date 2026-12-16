@@ -70,7 +70,8 @@
       </div>
     </div>
     <div class="actions">
-      <button class="go" hx-post="/matches/quick" hx-swap="none">▶ Play · random team</button>
+      <button class="go" hx-post="/matches/quick" hx-vals='{"mode":"rumble"}' hx-swap="none">🦆 Rubber Rumble · grab the duck</button>
+      <button hx-post="/matches/quick" hx-swap="none">▶ Play · random team</button>
       <button hx-post="/matches/quick" hx-vals='{"mode":"rounds"}' hx-swap="none">⚔ Play rounds · team vs team</button>
       <button class="ghost" hx-post="/matches/practice" hx-swap="none">🎯 Practice</button>
       <button class="ghost" hx-post="/replays/bots" hx-swap="none">🎬 Watch a bot match</button>
@@ -105,6 +106,7 @@
               <option value="rounds">Rounds: 2 teams, first to 5</option>
               <option value="bomb">Plant and defuse: rounds with a bomb</option>
               <option value="capture">Capture: hold zones A, B and C to 200 points</option>
+              <option value="rumble">Rubber Rumble: grab the golden duck, hold it to win</option>
             </select>
           </label>
         </div>

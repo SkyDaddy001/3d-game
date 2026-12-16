@@ -425,6 +425,10 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 			m.Chat(p, in.Chat, in.Team)
 			continue
 		}
+		if in.T == "honk" {
+			m.Honk(p)
+			continue
+		}
 		if in.T != "input" {
 			continue
 		}

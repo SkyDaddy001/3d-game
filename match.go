@@ -108,6 +108,7 @@ type Player struct {
 	DX, DY      float64
 	wantShoot   bool
 	chatAt      time.Time // when this player last sent a quick chat message
+	honkAt      time.Time // when this player last honked
 	wantPing    bool
 	pingAt      Point
 	cooldown    float64
@@ -277,8 +278,9 @@ type Snapshot struct {
 	XP        int          `json:"xp"`       // experience earned this match; set once the match is over
 	Trophies  int          `json:"trophies"` // trophy change this match; set once a ranked match is over
 	Ranked    bool         `json:"ranked"`
-	Round     *RoundView   `json:"round,omitempty"`    // set in rounds mode
-	Capture   *CaptureView `json:"capture,omitempty"`  // set in capture mode
+	Round     *RoundView   `json:"round,omitempty"`   // set in rounds mode
+	Capture   *CaptureView `json:"capture,omitempty"` // set in capture mode
+	Honks     []HonkView   `json:"honks,omitempty"`
 	Rumble    *RumbleView  `json:"rumble,omitempty"`   // set in Rubber Rumble
 	Bomb      *BombView    `json:"bomb,omitempty"`     // set in plant-and-defuse rounds
 	Grenades  []*Grenade   `json:"grenades,omitempty"` // grenades in the air near the player
@@ -294,6 +296,7 @@ type Match struct {
 	captureScores [2]int        // points per team
 	captureWinner int           // 1 or 2 once a team reaches the score limit
 	bomb          *bombState    // plant and defuse rounds; nil in other rounds
+	honks         []*Player     // honks waiting to be broadcast
 	duck          *duckState    // Rubber Rumble; nil in other modes
 	AutoStart     float64       // if set, start this many seconds after the first player arrives
 	rumbleLeft    float64       // seconds left in a Rubber Rumble match
@@ -1370,6 +1373,7 @@ func (m *Match) broadcast() {
 			snap.Lobby = lv
 		}
 		snap.Chat = m.chatsFor(me)
+		snap.Honks = m.honksFor(me)
 		snap.Me.Hidden = me.Alive && me.quiet >= bushQuiet && !me.swim && m.inBush(me.X, me.Y)
 		if m.round != nil {
 			snap.Round = m.roundView(me)
@@ -1438,6 +1442,7 @@ func (m *Match) broadcast() {
 	}
 	m.shots = m.shots[:0]
 	m.chats = m.chats[:0]
+	m.honks = m.honks[:0]
 }
 
 func clamp(v, lo, hi float64) float64 {

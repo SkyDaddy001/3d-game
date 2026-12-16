@@ -156,6 +156,9 @@ func (m *Match) stepRumble(dt float64) {
 			if best != nil {
 				d.carrier = best
 				d.vx, d.vy = 0, 0
+				if best.bot != nil {
+					m.honkLocked(best) // bots celebrate a grab
+				}
 				m.logEvent(fmt.Sprintf("%s grabbed the duck", best.Name))
 			}
 		}

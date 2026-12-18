@@ -22,7 +22,8 @@ func (s *Server) quickMatch(w http.ResponseWriter, r *http.Request) {
 	if s.limited(w, r, "quick", 30, time.Minute) {
 		return
 	}
-	if !requirePlayer(w, r) {
+	if _, _, ok := playerName(r, r.FormValue("mode")); !ok { // guests may quick-play Rubber Rumble
+		requirePlayer(w, r)
 		return
 	}
 	// "mode=rounds" asks for a team-versus-team rounds room, "mode=rumble" for Rubber Rumble

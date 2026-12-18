@@ -1192,6 +1192,20 @@ const hud = document.getElementById('status');
 const startBtn = document.getElementById('start');
 const backLink = document.getElementById('back');
 const againBtn = document.getElementById('again');
+// Invite: share this room's link with the phone's share sheet, or copy it on a computer.
+const inviteBtn = document.getElementById('invite');
+if (inviteBtn) inviteBtn.addEventListener('click', async () => {
+  const url = `${location.origin}/matches/${window.MATCH.id}`;
+  const text = curr?.rumble ? 'Grab the golden duck before I do 🦆' : 'Jump into my Arena Royale room';
+  try {
+    if (navigator.share) { await navigator.share({ title: 'Arena Royale', text, url }); return; }
+    await navigator.clipboard.writeText(`${text} ${url}`);
+    inviteBtn.textContent = '✓ Link copied';
+  } catch {
+    inviteBtn.textContent = url; // last resort: show it so it can be copied by hand
+  }
+  setTimeout(() => { inviteBtn.textContent = '📣 Invite'; }, 2500);
+});
 const sideAlpha = document.getElementById('side-alpha');
 const sideBravo = document.getElementById('side-bravo');
 const STICK = { x: 110, y: 0, r: 70, hit: 90 };
@@ -1207,6 +1221,7 @@ const SCOPE_BTN = { x: 0, y: 0, r: 30, hit: 38 };
 const CHAT_BTN = { x: 0, y: 0, r: 30, hit: 38 };
 const NEAR_BTN = { x: 0, y: 0, r: 30, hit: 38 };
 const MUTE_BTN = { x: 0, y: 0, r: 30, hit: 38 }, REPORT_BTN = { x: 0, y: 0, r: 30, hit: 38 };
+const HONK_BTN = { x: 0, y: 0, r: 30, hit: 38 };
 
 let VW = innerWidth, VH = innerHeight;
 function resize() {
@@ -1232,6 +1247,7 @@ function resize() {
   NEAR_BTN.x = innerWidth - 460; NEAR_BTN.y = innerHeight - 165;
   MUTE_BTN.x = innerWidth - 580; MUTE_BTN.y = innerHeight - 110;
   REPORT_BTN.x = innerWidth - 580; REPORT_BTN.y = innerHeight - 165;
+  HONK_BTN.x = innerWidth - 460; HONK_BTN.y = innerHeight - 220;
 }
 addEventListener('resize', resize);
 resize();
@@ -1289,6 +1305,7 @@ addEventListener('keydown', e => {
   if (k === 'h' || k === '?') { if (helpOpen) closeHelp(); else helpOpen = true; }
   if (k === 'k') toggleVoiceDeaf();
   if (k === 'o') reportLastSpeaker();
+  if (k === 'j') sendHonk();
   if (k === 't') startTalk(true);
   if (k === 'y') startTalk(false);
   if (k === 'v' || k === 'x') toggleChatWheel(k === 'v' ? 'team' : 'near');
@@ -1359,6 +1376,7 @@ overlay.addEventListener('pointerdown', e => {
     if (dist(p, NEAR_BTN) <= NEAR_BTN.hit) { toggleChatWheel('near'); pointers.set(e.pointerId, { role: 'menu' }); return; }
     if (dist(p, MUTE_BTN) <= MUTE_BTN.hit) { toggleVoiceDeaf(); pointers.set(e.pointerId, { role: 'menu' }); return; }
     if (dist(p, REPORT_BTN) <= REPORT_BTN.hit) { reportLastSpeaker(); pointers.set(e.pointerId, { role: 'menu' }); return; }
+    if (dist(p, HONK_BTN) <= HONK_BTN.hit) { sendHonk(); pointers.set(e.pointerId, { role: 'menu' }); return; }
     if (dist(p, SCOPE_BTN) <= SCOPE_BTN.hit && curr && curr.ammo.weapon === 'Sniper') { scoped = !scoped; pointers.set(e.pointerId, { role: 'menu' }); return; }
     if (dist(p, CROUCH_BTN) <= CROUCH_BTN.hit) { crouchToggle = !crouchToggle; pointers.set(e.pointerId, { role: 'menu' }); return; }
     if (dist(p, SHOP_BTN) <= SHOP_BTN.hit && curr && curr.me.alive) {
@@ -1540,6 +1558,7 @@ function onState(msg) {
   msg.grenades ??= [];
   if (msg.world) buildWorld(msg.world);
   if (msg.chat?.length) hearChat(msg.chat);
+  if (msg.honks?.length) hearHonks(msg.honks);
   updateCaptureMarkers(msg.capture);
   updateBombMarkers(msg.bomb);
   updateDuck(msg.rumble);
@@ -2531,6 +2550,7 @@ function drawTouchControls() {
   drawButton(NEAR_BTN, 'NEAR', C.gold, chatWheel === 'near' ? 0.9 : 0.5);
   drawButton(MUTE_BTN, voiceDeaf ? 'UNMUTE' : 'MUTE', C.main, voiceDeaf ? 0.9 : 0.5);
   drawButton(REPORT_BTN, 'REPORT', C.warn, 0.5);
+  drawButton(HONK_BTN, 'HONK', C.gold, 0.6);
 }
 
 // The sniper scope: a round window with fine cross lines; everything outside it is dark.
@@ -2784,9 +2804,10 @@ function updateDuck(r) {
   duck.visible = !!r;
   if (!r) return;
   const u = duck.userData;
-  if (r.carrier !== u.carrier) { // a grab or a drop: a quick squash pop
+  if (r.carrier !== u.carrier) { // a grab or a drop: a quick squash pop and a squeak
     u.pop = 1;
     u.carrier = r.carrier;
+    soundAt(r.duckX, r.duckY, squeakSound);
   }
   u.tx = r.duckX; u.ty = r.duckY;
 }
@@ -2896,6 +2917,57 @@ function sendChat(index) {
   sendToServer(JSON.stringify({ t: 'chat', k: index, team: chatWheel === 'team' }));
   chatWheel = null;
 }
+// ---------- Honk and squeak ----------
+let lastHonkSent = 0;
+function sendHonk() {
+  const now = performance.now();
+  if (now - lastHonkSent < 1000 || !curr?.me?.alive) return;
+  lastHonkSent = now;
+  ensureAudio();
+  sendToServer(JSON.stringify({ t: 'honk' }));
+}
+// A clown-car horn: two detuned reedy tones bending down, then a short second toot.
+function honkSound() {
+  tone(466, 0.2, 'sawtooth', 0.07, 392);
+  tone(587, 0.2, 'square', 0.05, 494);
+  tone(466, 0.14, 'sawtooth', 0.06, 415, 0.24);
+  tone(587, 0.14, 'square', 0.04, 523, 0.24);
+}
+// The duck's squeak: a quick rising chirp, then a falling one.
+function squeakSound() {
+  tone(1300, 0.09, 'sine', 0.1, 2300);
+  tone(2100, 0.11, 'triangle', 0.06, 1200, 0.09);
+}
+const honkTags = []; // { sprite, until }
+function hearHonks(list) {
+  const now = performance.now();
+  for (const h of list) {
+    soundAt(h.x, h.y, honkSound);
+    const mesh = playerMeshes.get(h.id);
+    if (!mesh) continue; // your own honk: you hear it, there is no avatar of you to pop
+    const tag = nameTag('HONK!', '#ffd23a');
+    tag.position.set(0, 58, 0);
+    tag.scale.multiplyScalar(1.3);
+    mesh.add(tag);
+    honkTags.push({ tag, mesh, until: now + 900 });
+    if (mesh.userData.wob) mesh.userData.wob.sqv += 6; // a squash pop
+  }
+}
+function animateHonks(now) {
+  for (let i = honkTags.length - 1; i >= 0; i--) {
+    const h = honkTags[i], left = (h.until - now) / 900;
+    if (left <= 0 || !h.mesh.parent) {
+      h.mesh.remove(h.tag);
+      h.tag.material.map.dispose();
+      h.tag.material.dispose();
+      honkTags.splice(i, 1);
+      continue;
+    }
+    h.tag.position.y = 58 + (1 - left) * 14;
+    h.tag.material.opacity = Math.min(1, left * 2);
+  }
+}
+
 function hearChat(list) {
   const now = performance.now();
   for (const c of list) chatFeed.push({ ...c, at: now });
@@ -2936,12 +3008,12 @@ const HELP_KEYS = [
   ['Move', 'W A S D'], ['Look', 'Mouse'], ['Fire', 'Left click or F'], ['Scope (sniper)', 'Right click or Z'],
   ['Jump', 'Space'], ['Crouch', 'Hold C or Ctrl'], ['Reload', 'R'], ['Switch weapon', '1-5 or wheel'],
   ['Shop', 'B, then 1-7'], ['Grenade', 'G'], ['Revive teammate', 'Hold E'], ['Ping', 'Q'],
-  ['Quick chat', 'V team, X nearby, then 1-8'], ['Team talk', 'Hold T'], ['Nearby talk', 'Hold Y'], ['Mute voice', 'K'], ['Report voice', 'O'], ['Full map', 'Tab or N'], ['Mute', 'M'], ['This screen', 'H'],
+  ['Quick chat', 'V team, X nearby, then 1-8'], ['Team talk', 'Hold T'], ['Nearby talk', 'Hold Y'], ['Mute voice', 'K'], ['Report voice', 'O'], ['Honk', 'J'], ['Full map', 'Tab or N'], ['Mute', 'M'], ['This screen', 'H'],
 ];
 const HELP_TOUCH = [
   ['Move', 'Left stick'], ['Look', 'Drag anywhere'], ['Fire, reload, swap', 'Right buttons'],
   ['Jump, crouch', 'Middle buttons'], ['Shop, grenade', 'Top right buttons'], ['Full map', 'Tap the radar'],
-  ['Ping', 'Tap the full map'], ['Mute, report voice', 'Bottom right, above TEAM'], ['This screen', '? at the top'],
+  ['Ping', 'Tap the full map'], ['Mute, report voice', 'Bottom right, above TEAM'], ['Honk', 'HONK, above NEAR'], ['This screen', '? at the top'],
 ];
 const HELP_TIPS = [
   'Aim at the head: a centred shot there does the most damage.',
@@ -3091,6 +3163,7 @@ function frame(now) {
 function renderFrame(now, dt, gameMs) {
   stepRagdolls(now, dt);
   animateDuck(now, dt);
+  animateHonks(now);
   stepPool(SPARKS, Math.min(dt, 0.05));
   stepPool(DUST, Math.min(dt, 0.05));
   for (let i = tracers.length - 1; i >= 0; i--) {
@@ -3328,6 +3401,8 @@ if (new URLSearchParams(location.search).has('debug')) {
     look: (a, p = 0) => { yaw = a; pitch = p; },
     wobble: () => { let m = 0; for (const mesh of playerMeshes.values()) { const w = mesh.userData.wob; if (w) m = Math.max(m, Math.abs(w.lx), Math.abs(w.lz), Math.abs(w.sq)); } return m; },
     ragdolls: () => ragdolls.length,
+    honks: () => honkTags.length,
+    honkSent: () => lastHonkSent,
     ragdollHeights: () => ragdolls.flatMap(r => Object.values(r.rd.p).map(p => Math.round(p[1]))),
     particles: () => SPARKS.life.reduce((n, l) => n + (l > 0), 0) + DUST.life.reduce((n, l) => n + (l > 0), 0),
     world: () => world,

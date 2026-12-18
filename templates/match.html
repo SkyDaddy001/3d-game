@@ -26,6 +26,9 @@
            background: rgba(6,16,30,0.6); padding: 8px 14px; border: 1px solid rgba(111,243,255,0.3); pointer-events: none; }
     #objectives .row { display: flex; justify-content: space-between; gap: 18px; padding: 2px 0; }
     #objectives .score { font-size: 15px; color: #6ff3ff; }
+    #guest-note { position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 10; font: 700 12px ui-monospace, Menlo, monospace;
+                  color: #ffe9a8; background: rgba(6,16,30,0.6); padding: 5px 12px; text-decoration: none; }
+    body.capture #guest-note { display: none; }
   </style>
 </head>
 <body>
@@ -45,10 +48,12 @@
     <button id="side-alpha" hx-post="/matches/{{.ID}}/side" hx-vals='{"side":"alpha"}' hx-swap="none" hidden>Join Alpha</button>
     <button id="side-bravo" hx-post="/matches/{{.ID}}/side" hx-vals='{"side":"bravo"}' hx-swap="none" hidden>Join Bravo</button>
     <button id="again" hx-post="/matches/quick" hx-swap="none" hidden>Play again</button>
+    {{if not .Replay}}<button id="invite" type="button" title="Invite friends to this room">📣 Invite</button>{{end}}
     <button id="help" title="Controls">?</button>
     <a id="back" href="/" hidden>Lobby</a>
   </div>
   <div id="objectives" hidden></div>
+  {{if .Guest}}<a id="guest-note" href="/">Playing as {{.Name}} · Sign up to keep your stats and use voice</a>{{end}}
   <script>window.MATCH = { id: {{.ID}}, name: {{.Name}}, replay: {{.Replay}} };</script>
   <script type="module" src="/static/game3d.js"></script>
 </body>

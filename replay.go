@@ -225,9 +225,9 @@ func (s *Server) replayPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, "match.html", struct {
-		ID, Name string
-		Replay   bool
-	}{id, sessionFrom(r).acc.Name, true})
+		ID, Name      string
+		Replay, Guest bool
+	}{id, sessionFrom(r).acc.Name, true, false})
 }
 
 // replayData serves the recording itself as JSON, compressed when the browser accepts it.

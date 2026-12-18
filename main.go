@@ -346,37 +346,47 @@ func (s *Server) startMatch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) matchPage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !ready(r) {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	name := sessionFrom(r).acc.Name
-	if s.get(id) == nil {
+	m := s.get(id)
+	if m == nil {
+		if !ready(r) {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
+	name, guest, ok := playerName(r, m.Info().Mode)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	s.render(w, "match.html", struct {
-		ID, Name string
-		Replay   bool
-	}{id, name, false})
+		ID, Name      string
+		Replay, Guest bool
+	}{id, name, false, guest})
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
-	if !requirePlayer(w, r) {
-		return
-	}
 	m := s.get(r.PathValue("id"))
 	if m == nil {
 		http.NotFound(w, r)
 		return
 	}
+	name, guest, allowed := playerName(r, m.Info().Mode)
+	if !allowed {
+		http.Error(w, "choose a usertag and verify your email first", http.StatusForbidden)
+		return
+	}
 	acc := sessionFrom(r).acc
-	p, ok := m.Join(acc.Name)
+	p, ok := m.Join(name)
 	if !ok {
 		http.Error(w, "match full or already started", http.StatusConflict)
 		return
 	}
 	m.SetLook(p, acc.Look.Code())
+	if guest {
+		m.MarkGuest(p)
+	}
 	c, err := websocket.Accept(w, r, nil) // same-origin check enforced by default
 	if err != nil {
 		m.Leave(p)

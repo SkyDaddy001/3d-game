@@ -109,6 +109,7 @@ type Player struct {
 	wantShoot   bool
 	chatAt      time.Time // when this player last sent a quick chat message
 	honkAt      time.Time // when this player last honked
+	guest       bool      // playing without an account: no voice, results not recorded
 	wantPing    bool
 	pingAt      Point
 	cooldown    float64
@@ -932,7 +933,7 @@ func (m *Match) finish(winner string, size int) {
 	if m.OnEnd != nil {
 		results := make([]PlayerResult, 0, len(m.players))
 		for _, p := range m.players {
-			if p.bot != nil {
+			if p.bot != nil || p.guest {
 				continue
 			}
 			results = append(results, PlayerResult{

@@ -54,6 +54,9 @@ func (m *Match) Voice(p *Player, frame []byte) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if p.guest {
+		return false // guests cannot talk
+	}
 	if p.gone || p.bot != nil || !p.voiceLimit(time.Now()) {
 		return false
 	}
@@ -62,7 +65,7 @@ func (m *Match) Voice(p *Player, frame []byte) bool {
 	}
 	packet := frame[1:]
 	for _, q := range m.players {
-		if q == p || q.gone || q.bot != nil {
+		if q == p || q.gone || q.bot != nil || q.guest { // guests do not hear voice either
 			continue
 		}
 		var flags byte

@@ -143,13 +143,20 @@ func pitchTo(p, q *Player) float64 {
 
 // updateStance applies crouching and jumping for one tick.
 func (p *Player) updateStance(dt float64) {
+	g := gravity
+	if p.lowGrav {
+		g = gravity * 0.3 // floaty: higher, slower jumps
+	}
 	if p.wantJump && p.Z == 0 && !p.crouch {
 		p.vz = jumpSpeed
+		if p.lowGrav {
+			p.vz = jumpSpeed * 1.6
+		}
 	}
 	p.wantJump = false
 	if p.Z > 0 || p.vz > 0 {
 		p.Z += p.vz * dt
-		p.vz -= gravity * dt
+		p.vz -= g * dt
 		if p.Z <= 0 {
 			p.Z, p.vz = 0, 0
 		}

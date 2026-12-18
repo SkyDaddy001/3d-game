@@ -100,6 +100,7 @@ func (m *Match) stepRumble(dt float64) {
 		return
 	}
 	m.rumbleLeft -= dt
+	m.stepChaos(dt)
 	for _, p := range m.players {
 		if p.Alive || p.respawn <= 0 {
 			continue
@@ -220,6 +221,9 @@ type RumbleView struct {
 	Top     []RumbleScore `json:"top"`
 	Me      int           `json:"me"`
 	Respawn float64       `json:"respawn,omitempty"`
+	Chaos   string        `json:"chaos,omitempty"`      // the chaos event on now, by key
+	Title   string        `json:"chaosTitle,omitempty"` // its name to show
+	ChaosIn float64       `json:"chaosIn"`              // seconds left in it, or until the next one
 }
 
 func (m *Match) rumbleView(me *Player) *RumbleView {
@@ -227,7 +231,10 @@ func (m *Match) rumbleView(me *Player) *RumbleView {
 		return nil
 	}
 	v := &RumbleView{DuckX: m.duck.X, DuckY: m.duck.Y, Left: math.Max(0, m.rumbleLeft), Goal: int(duckGoal),
-		Me: int(me.duckScore), Respawn: me.respawn}
+		Me: int(me.duckScore), Respawn: me.respawn, Chaos: m.chaos, Title: m.chaosTitle, ChaosIn: m.chaosNext}
+	if m.chaos != "" {
+		v.ChaosIn = m.chaosLeft
+	}
 	if m.duck.carrier != nil {
 		v.Carrier = m.duck.carrier.ID
 	}

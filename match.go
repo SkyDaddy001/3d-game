@@ -94,71 +94,75 @@ var weapons = []Weapon{
 }
 
 type Player struct {
-	respawn     float64 // Rubber Rumble: seconds until this player is back
-	duckScore   float64 // Rubber Rumble: points from holding the duck
-	kbX, kbY    float64 // knockback velocity, units per second
-	ID          int
-	Name        string
-	clan        string // clan tag shown above the player, fixed when they join
-	Team        int
-	X, Y, Aim   float64
-	HP          float64
-	Alive       bool
-	Place       int // final placement, set when the player is eliminated
-	DX, DY      float64
-	wantShoot   bool
-	chatAt      time.Time // when this player last sent a quick chat message
-	honkAt      time.Time // when this player last honked
-	guest       bool      // playing without an account: no voice, results not recorded
-	wantPing    bool
-	pingAt      Point
-	cooldown    float64
-	pingCool    float64
-	bloom       float64 // current spread in radians; grows while firing, recovers over time
-	revealLeft  float64 // seconds left during which this player is shown to everyone
-	weapon      int     // index into weapons
-	mags        [5]int  // rounds in the magazine, per weapon
-	reserves    [5]int  // spare rounds, per weapon
-	armed       bool    // ammo is initialized on first use
-	reloadLeft  float64 // seconds left in a reload; zero when not reloading
-	prevShoot   bool    // whether fire was held last tick, for semi-auto weapons
-	wantReload  bool
-	switchTo    int    // 1-based slot requested this tick, zero for none
-	hitSeq      int    // increments on every hit this player lands, for hit markers
-	hitKind     string // "body" or "head" for the most recent hit
-	gone        bool
-	downed      bool    // on the ground: can be revived by a teammate, bleeds out otherwise
-	bleed       float64 // seconds left before a downed player bleeds out
-	reviveProg  float64 // seconds of revive progress from a nearby teammate
-	hurtCool    float64 // seconds since last damage; health recovers when it reaches zero
-	wantRevive  bool
-	bot         *botState // set for computer-controlled players; nil for people
-	owned       [5]bool   // weapons the player has; the pistol from the start, others bought
-	credits     int
-	look        string // avatar look code shown to other players
-	wantBuy     int
-	lootSig     uint64  // signature of the pickup list last delivered to this player
-	obstSig     uint64  // signature of the obstacle list last delivered
-	echo        float64 // client clock value from the latest input, echoed back for ping
-	Pitch       float64 // up or down aim in radians; positive is up
-	Z           float64 // height of the feet above the ground while jumping
-	vz          float64
-	crouch      bool
-	wantJump    bool
-	armor       float64 // absorbs part of body damage until used up
-	grenades    int
-	wantThrow   bool
-	throwCool   float64
-	wantSide    int     // rounds: the side picked before the start (1 Alpha, 2 Bravo)
-	swim        bool    // in a lake: slow, low in the water, and unable to shoot
-	quiet       float64 // seconds since the player last fired
-	sentWorld   bool    // the fixed terrain has been delivered to this player
-	kills       int     // eliminations credited to this player
-	damage      float64 // total damage dealt to enemies
-	send        chan []byte
-	voice       chan []byte // voice packets for this player to hear
-	voiceWindow time.Time
-	voiceCount  int
+	respawn      float64 // Rubber Rumble: seconds until this player is back
+	duckScore    float64 // Rubber Rumble: points from holding the duck
+	kbX, kbY     float64 // knockback velocity, units per second
+	ID           int
+	Name         string
+	clan         string // clan tag shown above the player, fixed when they join
+	Team         int
+	X, Y, Aim    float64
+	HP           float64
+	Alive        bool
+	Place        int // final placement, set when the player is eliminated
+	DX, DY       float64
+	wantShoot    bool
+	chatAt       time.Time // when this player last sent a quick chat message
+	honkAt       time.Time // when this player last honked
+	guest        bool      // playing without an account: no voice, results not recorded
+	lowGrav      bool      // a low-gravity chaos event is on
+	partyGun     bool      // holding a shotgun handed out for a shotgun party
+	partyPrev    int       // weapon held before the shotgun party
+	ownedShotgun bool      // owned a shotgun before the party
+	wantPing     bool
+	pingAt       Point
+	cooldown     float64
+	pingCool     float64
+	bloom        float64 // current spread in radians; grows while firing, recovers over time
+	revealLeft   float64 // seconds left during which this player is shown to everyone
+	weapon       int     // index into weapons
+	mags         [5]int  // rounds in the magazine, per weapon
+	reserves     [5]int  // spare rounds, per weapon
+	armed        bool    // ammo is initialized on first use
+	reloadLeft   float64 // seconds left in a reload; zero when not reloading
+	prevShoot    bool    // whether fire was held last tick, for semi-auto weapons
+	wantReload   bool
+	switchTo     int    // 1-based slot requested this tick, zero for none
+	hitSeq       int    // increments on every hit this player lands, for hit markers
+	hitKind      string // "body" or "head" for the most recent hit
+	gone         bool
+	downed       bool    // on the ground: can be revived by a teammate, bleeds out otherwise
+	bleed        float64 // seconds left before a downed player bleeds out
+	reviveProg   float64 // seconds of revive progress from a nearby teammate
+	hurtCool     float64 // seconds since last damage; health recovers when it reaches zero
+	wantRevive   bool
+	bot          *botState // set for computer-controlled players; nil for people
+	owned        [5]bool   // weapons the player has; the pistol from the start, others bought
+	credits      int
+	look         string // avatar look code shown to other players
+	wantBuy      int
+	lootSig      uint64  // signature of the pickup list last delivered to this player
+	obstSig      uint64  // signature of the obstacle list last delivered
+	echo         float64 // client clock value from the latest input, echoed back for ping
+	Pitch        float64 // up or down aim in radians; positive is up
+	Z            float64 // height of the feet above the ground while jumping
+	vz           float64
+	crouch       bool
+	wantJump     bool
+	armor        float64 // absorbs part of body damage until used up
+	grenades     int
+	wantThrow    bool
+	throwCool    float64
+	wantSide     int     // rounds: the side picked before the start (1 Alpha, 2 Bravo)
+	swim         bool    // in a lake: slow, low in the water, and unable to shoot
+	quiet        float64 // seconds since the player last fired
+	sentWorld    bool    // the fixed terrain has been delivered to this player
+	kills        int     // eliminations credited to this player
+	damage       float64 // total damage dealt to enemies
+	send         chan []byte
+	voice        chan []byte // voice packets for this player to hear
+	voiceWindow  time.Time
+	voiceCount   int
 }
 
 // Controls is one client's input for a tick.
@@ -300,8 +304,13 @@ type Match struct {
 	honks         []*Player     // honks waiting to be broadcast
 	duck          *duckState    // Rubber Rumble; nil in other modes
 	AutoStart     float64       // if set, start this many seconds after the first player arrives
-	rumbleLeft    float64       // seconds left in a Rubber Rumble match
-	rng           *rand.Rand    // the match's own random source: bots and the map use it, so tests can fix it
+	chaos         string        // the chaos event on now, empty when none (Rubber Rumble)
+	chaosTitle    string
+	chaosLeft     float64    // seconds left in the current event
+	chaosNext     float64    // seconds until the next event
+	chaosLast     string     // the previous event, so it is not repeated straight away
+	rumbleLeft    float64    // seconds left in a Rubber Rumble match
+	rng           *rand.Rand // the match's own random source: bots and the map use it, so tests can fix it
 	mu            sync.Mutex
 	ID            string
 	players       map[int]*Player
@@ -807,7 +816,7 @@ func (m *Match) step(dt float64) {
 			}
 			continue
 		}
-		speed := moveSpeed
+		speed := moveSpeed * m.chaosSpeed()
 		p.swim = m.inWater(p.X, p.Y)
 		p.quiet = math.Min(p.quiet+dt, 10)
 		if p.swim { // both hands are busy: no shooting, throwing, crouching, or jumping
@@ -1199,7 +1208,7 @@ func (m *Match) shootRay(p *Player, angle, pitch, reach, dmg, headDmg float64) (
 	}
 	m.hurt(target, p, d, targetHead)
 	if target.Alive && !target.downed {
-		target.knock(target.X-p.X, target.Y-p.Y, d*knockPerDamage)
+		m.push(target, target.X-p.X, target.Y-p.Y, d*knockPerDamage)
 	}
 	return true, targetHead
 }
@@ -1457,15 +1466,18 @@ func clamp(v, lo, hi float64) float64 {
 }
 
 // knock adds a push of the given speed in the direction (dx, dy), capped at knockMax.
-func (p *Player) knock(dx, dy, speed float64) {
+func (p *Player) knock(dx, dy, speed float64) { p.knockCapped(dx, dy, speed, knockMax) }
+
+// knockCapped adds a push like knock, with its own cap.
+func (p *Player) knockCapped(dx, dy, speed, limit float64) {
 	l := math.Hypot(dx, dy)
 	if l < 1e-6 || speed <= 0 {
 		return
 	}
 	p.kbX += dx / l * speed
 	p.kbY += dy / l * speed
-	if v := math.Hypot(p.kbX, p.kbY); v > knockMax {
-		p.kbX, p.kbY = p.kbX/v*knockMax, p.kbY/v*knockMax
+	if v := math.Hypot(p.kbX, p.kbY); v > limit {
+		p.kbX, p.kbY = p.kbX/v*limit, p.kbY/v*limit
 	}
 }
 

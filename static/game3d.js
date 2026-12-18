@@ -1076,6 +1076,7 @@ function animateAvatar(root, p, speed, dt, now, mate) {
   u.body.rotation.x += w.lx * alive;
   u.body.rotation.z = w.lz * alive;
   u.head.rotation.x = -w.lx * 1.1 * alive;
+  u.head.scale.setScalar(lerp(u.head.scale.x, curr?.rumble?.chaos === 'giant' ? 2.2 : 1, 0.12)); // giant heads event
   u.head.rotation.z += -w.lz * 1.4 * alive;
   u.armL.rotation.z = (w.lz * 2.2 + Math.max(0, -w.lx) * 1.5) * alive;
   const sq = 1 + w.sq;
@@ -2752,7 +2753,8 @@ function rumbleText(msg) {
   const r = msg.rumble, secs = Math.ceil(r.left);
   const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
   const who = r.carrier === msg.me.id ? 'YOU HAVE THE DUCK!' : r.carrier ? 'Duck taken: knock it loose' : 'Duck loose: grab it';
-  return `Rubber Rumble · ${clock} · you ${r.me}/${r.goal} · ${who}`;
+  const chaos = r.chaos ? ` · 🎉 ${r.chaosTitle} ${Math.ceil(r.chaosIn)}s` : '';
+  return `Rubber Rumble · ${clock} · you ${r.me}/${r.goal} · ${who}${chaos}`;
 }
 function renderRumbleBoard(r, myId) {
   const panel = document.getElementById('objectives');
@@ -3015,13 +3017,21 @@ const HELP_TOUCH = [
   ['Jump, crouch', 'Middle buttons'], ['Shop, grenade', 'Top right buttons'], ['Full map', 'Tap the radar'],
   ['Ping', 'Tap the full map'], ['Mute, report voice', 'Bottom right, above TEAM'], ['Honk', 'HONK, above NEAR'], ['This screen', '? at the top'],
 ];
-const HELP_TIPS = [
+const HELP_TIPS_BR = [
   'Aim at the head: a centred shot there does the most damage.',
   'Crouch behind small crates. Big crates and containers hide you standing.',
   'A bush hides you from a distance until you fire. You cannot shoot while swimming.',
   'Stay inside the red circle. Coins and eliminations pay for better weapons.',
 ];
+const HELP_TIPS_RUMBLE = [
+  'Grab the golden duck: walk into it. Hold it to score; first to 60 wins.',
+  'Any hit knocks the duck loose. Shoot whoever has it!',
+  'Bonked? You are back in 3 seconds. Stay inside the ring.',
+  'Every 30 seconds a chaos twist kicks in. Press J to honk.',
+];
+let HELP_TIPS = HELP_TIPS_BR;
 function drawHelp() {
+  HELP_TIPS = curr?.rumble ? HELP_TIPS_RUMBLE : HELP_TIPS_BR;
   const rows = touchActive ? HELP_TOUCH : HELP_KEYS;
   const w = Math.min(520, VW - 24), rowH = 22, h = 96 + rows.length * rowH + HELP_TIPS.length * 18;
   const x = VW / 2 - w / 2, y = Math.max(60, VH / 2 - h / 2);
@@ -3094,6 +3104,21 @@ function drawOverlay(now) {
     ctx.font = font(22, 800);
     ctx.fillText('DOWNED // TEAMMATE CAN REVIVE YOU', VW / 2, VH / 2 + 70);
     noGlow();
+  }
+  // A chaos event announces itself across the middle of the screen for its first three seconds.
+  const rc = curr.rumble;
+  if (rc?.chaos && rc.chaosIn > 7 && !bigMap) {
+    const t = (10 - rc.chaosIn) / 2, pop = 1 + Math.sin(Math.min(t, 1) * Math.PI) * 0.25;
+    ctx.save();
+    ctx.translate(VW / 2, VH * 0.32);
+    ctx.scale(pop, pop);
+    ctx.textAlign = 'center';
+    glow(C.gold, 18);
+    ctx.fillStyle = C.gold;
+    ctx.font = font(40, 900);
+    ctx.fillText(`🎉 ${rc.chaosTitle}!`, 0, 0);
+    noGlow();
+    ctx.restore();
   }
   if (curr.started && !curr.me.alive && !curr.over && !bigMap && !REPLAY) {
     glow(C.bad, 12);
